@@ -6,6 +6,16 @@ import yt_dlp
 os.makedirs("downloads", exist_ok=True)
 
 def _get_cookies_path():
+    # اگر متغیر محیطی COOKIES_TXT در Railway تنظیم شده باشد، آن را در فایل cookies.txt ذخیره می‌کند
+    cookies_env = os.getenv("COOKIES_TXT", "").strip()
+    if cookies_env:
+        try:
+            with open("cookies.txt", "w", encoding="utf-8", newline="\n") as f:
+                f.write(cookies_env)
+            return "cookies.txt"
+        except Exception as e:
+            print("Failed to write cookies.txt from COOKIES_TXT:", e, flush=True)
+
     if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0:
         return "cookies.txt"
     return None
@@ -22,7 +32,7 @@ def _base_ydl_opts():
     return opts
 
 def google_search_music(query, max_results=5):
-    """جست‌وجوی آهنگ در یوتیوب با yt-dlp و پشتیبانی از cookies.txt"""
+    """جست‌وجوی آهنگ در یوتیوب با yt-dlp و پشتیبانی از cookies.txt / COOKIES_TXT"""
     results = []
     search_query = f"ytsearch{max_results}:{query}"
     ydl_opts = _base_ydl_opts()
@@ -53,7 +63,7 @@ def google_search_music(query, max_results=5):
     return results
 
 def download_audio(query_or_url, out_path=None):
-    """دانلود صوت از یوتیوب با yt-dlp و پشتیبانی از cookies.txt"""
+    """دانلود صوت از یوتیوب با yt-dlp و پشتیبانی از cookies.txt / COOKIES_TXT"""
     target = query_or_url if query_or_url.startswith(("http://", "https://")) else f"ytsearch1:{query_or_url}"
     outtmpl = out_path if out_path else os.path.join("downloads", "%(id)s.%(ext)s")
 
