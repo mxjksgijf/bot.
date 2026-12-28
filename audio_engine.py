@@ -1,13 +1,8 @@
 import os
-import re
 import subprocess
-import requests
 import yt_dlp
 
 os.makedirs("downloads", exist_ok=True)
-
-RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
-RAPIDAPI_HOST = os.getenv("RAPIDAPI_HOST", "youtube-mp36.p.rapidapi.com").strip()
 
 
 def _base_ydl_opts():
@@ -15,25 +10,30 @@ def _base_ydl_opts():
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "noprogress": True,
     }
 
 
-def _extract_video_id(url):
-    """استخراج آیدی ۱۱ کاراکتری ویدیوی یوتیوب از لینک"""
-    patterns = [
-        r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
-        r"youtu\.be\/([0-9A-Za-z_-]{11})",
-        r"shorts\/([0-9A-Za-z_-]{11})",
+def convert_video_to_mp3(video_path, mp3_path=None):
+    """تبدیل فایل ویدیو به MP3 با ffmpeg"""
+    if not mp3_path:
+        base, _ = os.path.splitext(video_path)
+        mp3_path = f"{base}.mp3"
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_path,
+        "-vn",           # حذف تصویر ویدیو
+        "-ab", "192k",   # کیفیت صدا
+        "-ar", "44100",
+        mp3_path,
     ]
-    for pat in patterns:
-        m = re.search(pat, url)
-        if m:
-            return m.group(1)
-    return None
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    return mp3_path
 
 
 def google_search_music(query, max_results=5):
-    """جست‌وجوی آهنگ در یوتیوب با yt-dlp (بدون دانلود و بدون نیاز به کوکی)"""
+    """جست‌وجوی آهنگ در یوتیوب با yt-dlp"""
     results = []
     search_query = f"ytsearch{max_results}:{query}"
     ydl_opts = _base_ydl_opts()
@@ -60,7 +60,6 @@ def google_search_music(query, max_results=5):
                         "id": i,
                         "title": title,
                         "url": url,
-                        "video_id": vid_id or _extract_video_id(url),
                         "duration": entry.get("duration") or 0,
                     })
     except Exception as e:
@@ -68,47 +67,60 @@ def google_search_music(query, max_results=5):
     return results
 
 
-def _download_via_rapidapi(video_id, title, out_path=None):
-    """دریافت لینک مستقیم MP3 از RapidAPI و دانلود فایل"""
-    if not RAPIDAPI_KEY:
-        raise RuntimeError("متغیر RAPIDAPI_KEY در Railway تنظیم نشده است.")
+def download_video_and_convert(query_or_url, out_path=None):
+    """دانلود فیلم از یوتیوب و تبدیل آن به MP3 بدون وب‌سرویس"""
+    target = (
+        query_or_url
+        if query_or_url.startswith(("http://", "https://"))
+        else f"ytsearch1:{query_or_url}"
+    )
 
-    api_url = f"https://{RAPIDAPI_HOST}/dl"
-    headers = {
-        "x-rapidapi-key": RAPIDAPI_KEY,
-        "x-rapidapi-host": RAPIDAPI_HOST,
-    }
-    resp = requests.get(api_url, headers=headers, params={"id": video_id}, timeout=25)
-    resp.raise_for_status()
-    data = resp.json()
+    ydl_opts = _base_ydl_opts()
+    ydl_opts.update({
+        # اولویت با ویدیوی کامل mp4 یا بهترین فرمت موجود
+        "format": "best[ext=mp4]/best/bestaudio",
+        "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
+    })
 
-    mp3_link = data.get("link")
-    api_title = data.get("title") or title
-    if not mp3_link:
-        msg = data.get("msg") or data.get("status") or "لینک MP3 از RapidAPI دریافت نشد."
-        raise RuntimeError(f"RapidAPI Error: {msg}")
+    # اگر در Railway کوکی گذاشته‌اید، خودکار استفاده می‌شود
+    cookies_file = "cookies.txt"
+    if os.path.exists(cookies_file) and os.path.getsize(cookies_file) > 0:
+        ydl_opts["cookiefile"] = cookies_file
 
-    dest = out_path or os.path.join("downloads", f"{video_id}.mp3")
-    with requests.get(mp3_link, stream=True, timeout=45) as r:
-        r.raise_for_status()
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(target, download=True)
+        if isinstance(info, dict) and "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
+            info = entries[0]
 
-    if not os.path.exists(dest) or os.path.getsize(dest) < 10_000:
-        raise RuntimeError("فایل صوتی دانلودشده از RapidAPI معتبر نیست.")
+        video_path = ydl.prepare_filename(info)
+        vid_id = info.get("id", "music")
+        title = info.get("title") or query_or_url
+        url = info.get("webpage_url") or query_or_url
+        duration = info.get("duration") or 0
+
+    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+    mp3_path = convert_video_to_mp3(video_path, dest_mp3)
+
+    # حذف فایل ویدیوی موقت پس از تبدیل
+    if os.path.exists(video_path) and os.path.abspath(video_path) != os.path.abspath(mp3_path):
+        try:
+            os.remove(video_path)
+        except OSError:
+            pass
 
     return {
-        "title": api_title,
-        "file": dest,
-        "url": f"https://www.youtube.com/watch?v={video_id}",
-        "duration": data.get("duration") or 0,
+        "title": title,
+        "file": mp3_path,
+        "url": url,
+        "duration": duration,
     }
 
 
 def _download_soundcloud_fallback(query_or_url, out_path=None):
-    """پشتیبان: دانلود از ساندکلاد در صورت خطا در RapidAPI"""
+    """پشتیبان خودکار: دانلود از ساندکلاد در صورت مسدود بودن یوتیوب روی سرور"""
     target = (
         query_or_url
         if query_or_url.startswith(("http://", "https://"))
@@ -130,7 +142,7 @@ def _download_soundcloud_fallback(query_or_url, out_path=None):
         if isinstance(info, dict) and "entries" in info:
             entries = [e for e in (info.get("entries") or []) if e]
             if not entries:
-                raise RuntimeError("نتیجه‌ای پیدا نشد.")
+                raise RuntimeError("نتیجه‌ای در ساندکلاد پیدا نشد.")
             info = entries[0]
         vid_id = info.get("id", "music")
         title = info.get("title") or query_or_url
@@ -142,29 +154,15 @@ def _download_soundcloud_fallback(query_or_url, out_path=None):
 
 
 def download_audio(query_or_url, out_path=None):
-    """ابتدا سرچ در یوتیوب و دانلود از RapidAPI؛ در صورت خطا، ساندکلاد به عنوان پشتیبان"""
-    video_id = None
-    title = query_or_url
-
-    if query_or_url.startswith(("http://", "https://")):
-        video_id = _extract_video_id(query_or_url)
-    else:
-        results = google_search_music(query_or_url, max_results=1)
-        if results:
-            video_id = results[0].get("video_id") or _extract_video_id(results[0]["url"])
-            title = results[0].get("title") or query_or_url
-
-    if video_id and RAPIDAPI_KEY:
-        try:
-            return _download_via_rapidapi(video_id, title, out_path)
-        except Exception as e:
-            print("RapidAPI Download Error (falling back to SoundCloud):", e, flush=True)
-
-    return _download_soundcloud_fallback(query_or_url, out_path)
+    """ابتدا دانلود ویدیو از یوتیوب و تبدیل به MP3؛ در صورت خطا سوییچ خودکار به ساندکلاد"""
+    try:
+        return download_video_and_convert(query_or_url, out_path)
+    except Exception as e:
+        print("YouTube Video Download Error (falling back to SoundCloud):", e, flush=True)
+        return _download_soundcloud_fallback(query_or_url, out_path)
 
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
-    """ساخت فیلتر FFmpeg برای کنترل ولوم، سرعت، بیس و تریبل"""
     vol = max(1, min(200, volume)) / 100.0
     spd = max(0.5, min(5.0, speed))
     bass_db = (max(0, min(100, bass)) / 100.0) * 15
@@ -185,7 +183,6 @@ def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
 
 
 def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0):
-    """خروجی گرفتن از فایل صوتی با افکت‌های انتخاب‌شده"""
     af = build_ffmpeg_filter(volume, speed, bass, treble)
     cmd = ["ffmpeg", "-y"]
     if seek_sec > 0:
@@ -193,3 +190,4 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
     cmd += ["-i", input_file, "-af", af, output_file]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
+    
