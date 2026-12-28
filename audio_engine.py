@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -124,8 +125,90 @@ def convert_video_to_mp3(video_path, mp3_path=None):
     return mp3_path
 
 
+
+def search_deezer_music(query, max_results=5):
+    """جست‌وجوی آهنگ با Deezer API (رایگان و بدون نیاز به API Key)."""
+    results = []
+    try:
+        url = (
+            f"https://api.deezer.com/search?"
+            f"q={urllib.parse.quote(query)}&limit={max_results}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        items = data.get("data") or []
+        for item in items[:max_results]:
+            title = (item.get("title") or "").strip()
+            artist = ((item.get("artist") or {}).get("name") or "").strip()
+            full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+            link = item.get("link") or item.get("preview") or ""
+            duration = int(item.get("duration") or 0)
+            if link:
+                results.append({
+                    "id": len(results) + 1,
+                    "title": full_title,
+                    "url": link,
+                    "duration": duration,
+                    "source": "Deezer",
+                    "preview": item.get("preview") or "",
+                })
+    except Exception as e:
+        print(f"Deezer Search Error: {e}", flush=True)
+    return results
+
+
+def search_itunes_music(query, max_results=5):
+    """جست‌وجوی آهنگ با iTunes Search API (رایگان و بدون نیاز به API Key)."""
+    results = []
+    try:
+        url = (
+            f"https://itunes.apple.com/search?"
+            f"term={urllib.parse.quote(query)}&entity=song&limit={max_results}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        items = data.get("results") or []
+        for item in items[:max_results]:
+            title = (item.get("trackName") or "").strip()
+            artist = (item.get("artistName") or "").strip()
+            full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+            link = item.get("trackViewUrl") or item.get("previewUrl") or ""
+            duration = int((item.get("trackTimeMillis") or 0) / 1000)
+            if link:
+                results.append({
+                    "id": len(results) + 1,
+                    "title": full_title,
+                    "url": link,
+                    "duration": duration,
+                    "source": "iTunes",
+                    "preview": item.get("previewUrl") or "",
+                })
+    except Exception as e:
+        print(f"iTunes Search Error: {e}", flush=True)
+    return results
+
+
 def google_search_music(query, max_results=5):
-    """دستور سرچ: فقط در گوگل جست‌وجو می‌کند (و اگر گوگل محدود بود با DuckDuckGo)."""
+    """دستور سرچ:
+    1) جست‌وجو با Deezer API (بدون نیاز به API Key و بدون محدودیت دیتاسنتر)
+    2) Fallback به iTunes Search API
+    3) Fallback نهایی به گوگل / DuckDuckGo
+    """
+    results = search_deezer_music(query, max_results=max_results)
+    if results:
+        print(f"Search OK via Deezer: {len(results)} results", flush=True)
+        return results
+
+    results = search_itunes_music(query, max_results=max_results)
+    if results:
+        print(f"Search OK via iTunes: {len(results)} results", flush=True)
+        return results
+
+    print("Deezer & iTunes empty; falling back to Google web search...", flush=True)
     return _web_search_google(query, max_results=max_results)
 
 
