@@ -67,8 +67,8 @@ def google_search_music(query, max_results=5):
     return results
 
 
-def download_video_and_convert(query_or_url, out_path=None):
-    """دانلود فیلم از یوتیوب و تبدیل آن به MP3 بدون وب‌سرویس"""
+def download_audio(query_or_url, out_path=None):
+    """فقط دانلود ویدیو از یوتیوب و تبدیل به MP3 (بدون ساندکلاد)"""
     target = (
         query_or_url
         if query_or_url.startswith(("http://", "https://"))
@@ -77,12 +77,11 @@ def download_video_and_convert(query_or_url, out_path=None):
 
     ydl_opts = _base_ydl_opts()
     ydl_opts.update({
-        # اولویت با ویدیوی کامل mp4 یا بهترین فرمت موجود
         "format": "best[ext=mp4]/best/bestaudio",
         "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
     })
 
-    # اگر در Railway کوکی گذاشته‌اید، خودکار استفاده می‌شود
+    # اگر cookies.txt موجود باشد، استفاده می‌شود
     cookies_file = "cookies.txt"
     if os.path.exists(cookies_file) and os.path.getsize(cookies_file) > 0:
         ydl_opts["cookiefile"] = cookies_file
@@ -104,62 +103,19 @@ def download_video_and_convert(query_or_url, out_path=None):
     dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
     mp3_path = convert_video_to_mp3(video_path, dest_mp3)
 
-    # حذف فایل ویدیوی موقت پس از تبدیل
     if os.path.exists(video_path) and os.path.abspath(video_path) != os.path.abspath(mp3_path):
         try:
             os.remove(video_path)
         except OSError:
             pass
 
+    print(f"YT Video -> MP3 OK: {title} ({mp3_path})", flush=True)
     return {
         "title": title,
         "file": mp3_path,
         "url": url,
         "duration": duration,
     }
-
-
-def _download_soundcloud_fallback(query_or_url, out_path=None):
-    """پشتیبان خودکار: دانلود از ساندکلاد در صورت مسدود بودن یوتیوب روی سرور"""
-    target = (
-        query_or_url
-        if query_or_url.startswith(("http://", "https://"))
-        else f"scsearch1:{query_or_url}"
-    )
-    outtmpl = out_path if out_path else os.path.join("downloads", "%(id)s.%(ext)s")
-    ydl_opts = _base_ydl_opts()
-    ydl_opts.update({
-        "format": "bestaudio/best",
-        "outtmpl": outtmpl,
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "192",
-        }],
-    })
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target, download=True)
-        if isinstance(info, dict) and "entries" in info:
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                raise RuntimeError("نتیجه‌ای در ساندکلاد پیدا نشد.")
-            info = entries[0]
-        vid_id = info.get("id", "music")
-        title = info.get("title") or query_or_url
-        url = info.get("webpage_url") or query_or_url
-        duration = info.get("duration") or 0
-        mp3_path = os.path.join("downloads", f"{vid_id}.mp3")
-        file_path = out_path if (out_path and os.path.exists(out_path)) else mp3_path
-        return {"title": title, "file": file_path, "url": url, "duration": duration}
-
-
-def download_audio(query_or_url, out_path=None):
-    """ابتدا دانلود ویدیو از یوتیوب و تبدیل به MP3؛ در صورت خطا سوییچ خودکار به ساندکلاد"""
-    try:
-        return download_video_and_convert(query_or_url, out_path)
-    except Exception as e:
-        print("YouTube Video Download Error (falling back to SoundCloud):", e, flush=True)
-        return _download_soundcloud_fallback(query_or_url, out_path)
 
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
@@ -190,4 +146,3 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
     cmd += ["-i", input_file, "-af", af, output_file]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
-    
