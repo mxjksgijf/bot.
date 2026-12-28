@@ -209,31 +209,30 @@ def google_search_music(query, max_results=5):
 
 
 def download_audio(query_or_url, out_path=None):
-    """دستور پخش: جست‌وجو و دانلود از یوتیوب (اول با کوکی، در صورت خطا بدون کوکی)
-    و تبدیل فیلم/فایل به MP3 و حذف فایل اولیه.
+    """دستور پخش: جست‌وجو و دانلود از یوتیوب (با کوکی و کلاینت‌های متنوع، سپس بدون کوکی)
+    و در صورت خطا، fallback به SoundCloud (scsearch1) و تبدیل به MP3.
     """
-    target = (
-        query_or_url
-        if query_or_url.startswith(("http://", "https://"))
-        else f"ytsearch1:{query_or_url}"
-    )
+    is_url = query_or_url.startswith(("http://", "https://"))
+    target = query_or_url if is_url else f"ytsearch1:{query_or_url}"
 
-    # اول تلاش برای گرفتن ویدیوی mp4 (برای تبدیل به موزیک)، سپس bestaudio/best
+    fmt = "bestaudio/best/best*"
     attempts = [
-        (True, None, "best[ext=mp4]/bestaudio/best"),
-        (True, ["mweb", "tv", "android"], "best[ext=mp4]/bestaudio/best"),
-        (False, None, "best[ext=mp4]/bestaudio/best"),
-        (False, ["android", "tv", "mweb"], "best[ext=mp4]/bestaudio/best"),
+        (True, None, fmt),
+        (True, ["web", "web_safari"], fmt),
+        (True, ["mweb", "tv", "android"], fmt),
+        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt),
+        (False, None, fmt),
+        (False, ["android", "tv", "mweb"], fmt),
     ]
 
     info = None
     video_path = None
     last_error = None
 
-    for use_cookies, clients, fmt in attempts:
+    for use_cookies, clients, attempt_fmt in attempts:
         ydl_opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients)
         ydl_opts.update({
-            "format": fmt,
+            "format": attempt_fmt,
             "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
         })
         label = f"cookies={use_cookies}, clients={clients or 'default'}"
@@ -254,8 +253,35 @@ def download_audio(query_or_url, out_path=None):
             last_error = e
             print(f"YouTube yt-dlp failed ({label}): {e}", flush=True)
 
+    # Fallback به SoundCloud در صورت شکست تمام تلاش‌های یوتیوب
+    if (info is None or not video_path) and not is_url:
+        sc_target = f"scsearch1:{query_or_url}"
+        sc_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "noprogress": True,
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join("downloads", "sc_%(id)s.%(ext)s"),
+        }
+        try:
+            print(f"Trying SoundCloud fallback on {sc_target}...", flush=True)
+            with yt_dlp.YoutubeDL(sc_opts) as ydl:
+                extracted = ydl.extract_info(sc_target, download=True)
+                if isinstance(extracted, dict) and "entries" in extracted:
+                    entries = [e for e in (extracted.get("entries") or []) if e]
+                    if not entries:
+                        raise RuntimeError("آهنگی در ساندکلاد پیدا نشد.")
+                    extracted = entries[0]
+                video_path = ydl.prepare_filename(extracted)
+                info = extracted
+            print("SoundCloud fallback OK", flush=True)
+        except Exception as sc_err:
+            last_error = sc_err
+            print(f"SoundCloud fallback failed: {sc_err}", flush=True)
+
     if info is None or not video_path:
-        raise last_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
+        raise last_error or RuntimeError("دانلود از یوتیوب و ساندکلاد ناموفق بود.")
 
     vid_id = info.get("id", "music")
     title = info.get("title") or query_or_url
