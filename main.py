@@ -280,6 +280,60 @@ def search_radio_browser(query, limit=5):
         print("Radio Browser Search Error:", e, flush=True)
         return []
 
+
+import yt_dlp
+
+SAVED_RADIOS_FILE = "saved_radios.json"
+
+def load_saved_radios():
+    if os.path.exists(SAVED_RADIOS_FILE):
+        try:
+            with open(SAVED_RADIOS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    RADIO_STATIONS.update(data)
+        except Exception:
+            pass
+
+def save_radio_station(name, stream_url):
+    RADIO_STATIONS[name] = stream_url
+    try:
+        with open(SAVED_RADIOS_FILE, "w", encoding="utf-8") as f:
+            json.dump(RADIO_STATIONS, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("Save radio error:", e, flush=True)
+
+def extract_stream_url_from_page(page_url):
+    """تلاش برای استخراج لینک مستقیم استریم (.m3u8 / .mp3) با yt-dlp و regex"""
+    try:
+        ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True}
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(page_url, download=False)
+            if isinstance(info, dict):
+                if info.get("url"):
+                    return info["url"]
+                formats = info.get("formats") or []
+                for fmt in reversed(formats):
+                    if fmt.get("url") and ("m3u8" in fmt["url"] or fmt.get("acodec") != "none"):
+                        return fmt["url"]
+    except Exception as e:
+        print("yt-dlp extract error:", e, flush=True)
+
+    try:
+        req = urllib.request.Request(page_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        pattern = r'https?://[^\s"\'<>]+?\.(?:m3u8|mp3)(?:\?[^\s"\'<>]*)?'
+        matches = re.findall(pattern, html)
+        if matches:
+            return matches[0]
+    except Exception as e:
+        print("HTML scan error:", e, flush=True)
+
+    return None
+
+load_saved_radios()
+
 async def start_live_radio(client, chat_guid, reply, station_name, stream_url):
     """پخش زنده رادیو در ویس‌چت از طریق لینک استریم یا بافر ffmpeg"""
     await stop_playback(chat_guid)
@@ -292,13 +346,18 @@ async def start_live_radio(client, chat_guid, reply, station_name, stream_url):
         radio_file = Path("downloads/live_radio.mp3")
         radio_file.parent.mkdir(exist_ok=True)
         radio_proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", stream_url,
+            "ffmpeg", "-y",
+            "-user_agent", "Mozilla/5.0",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-i", stream_url,
             "-vn", "-acodec", "libmp3lame", "-b:a", "128k",
             str(radio_file),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.sleep(3)
+        await asyncio.sleep(6)
         if not radio_file.exists() or radio_file.stat().st_size == 0:
             try:
                 radio_proc.terminate()
@@ -332,6 +391,7 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊پخش (ریپلای روی فایل)
 ┊موزیک رندوم
 ┊لیست رادیو | رادیو + نام یا لینک
+┊سرچ رادیو | ذخیره رادیو + اسم + لینک
 ┊دانلود آهنگ
 ┊ارسال شماره نتیجه
 
@@ -496,6 +556,31 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         else:
             names = "\n".join([f"• {name}" for name in RADIO_STATIONS.keys()])
             await reply(f"📻 لیست ایستگاه‌های رادیو:\n{names}\n\nمثال: رادیو پیام")
+
+    elif t.startswith("ذخیره رادیو "):
+        parts = t.replace("ذخیره رادیو ", "", 1).strip().split(maxsplit=1)
+        if len(parts) < 2:
+            await reply("فرمت درست:\nذخیره رادیو <اسم> <لینک>\nمثال: ذخیره رادیو rj https://play.radiojavan.com/tv")
+            return
+        station_name, raw_url = parts[0].strip(), parts[1].strip()
+        if not raw_url.startswith(("http://", "https://")):
+            await reply("❌ لینک باید با http یا https شروع شود.")
+            return
+
+        await reply(f"⏳ در حال استخراج و ذخیره استریم برای «{station_name}» ...")
+        if raw_url.endswith((".m3u8", ".mp3")) or ".m3u8?" in raw_url or ".mp3?" in raw_url:
+            stream_url = raw_url
+        else:
+            stream_url = await asyncio.to_thread(extract_stream_url_from_page, raw_url)
+
+        if not stream_url:
+            await reply("❌ نتوانستم لینک استریم مستقیم را از این صفحه استخراج کنم (احتمالاً با جاوااسکریپت محافظت شده).")
+            return
+
+        save_radio_station(station_name, stream_url)
+        await reply(f"✅ رادیو «{station_name}» ذخیره شد!\nدر حال شروع پخش...")
+        if client and chat_guid:
+            await start_live_radio(client, chat_guid, reply, station_name, stream_url)
 
     elif t.startswith("سرچ رادیو "):
         q = t.replace("سرچ رادیو ", "", 1).strip()
