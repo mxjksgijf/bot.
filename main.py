@@ -5,7 +5,14 @@ import re
 import logging
 from pathlib import Path
 from database import Database
-from audio_engine import google_search_music, download_audio, apply_audio_effects
+from audio_engine import (
+    google_search_music,
+    search_deezer_music,
+    search_itunes_music,
+    search_musicbrainz_music,
+    download_audio,
+    apply_audio_effects,
+)
 
 logging.basicConfig(level=logging.INFO)
 
@@ -524,6 +531,57 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         await reply("وضعیت اشتراک: فعال")
 
     # ---------- پخش و جست‌وجو ----------
+    elif (
+        t.startswith("سرچ دیزر ")
+        or t.startswith("دیزر ")
+        or t.startswith("سرچ آیتونز ")
+        or t.startswith("آیتونز ")
+        or t.startswith("سرچ موزیک برینز ")
+        or t.startswith("سرچ موزیک‌برینز ")
+        or t.startswith("موزیک برینز ")
+        or t.startswith("موزیک‌برینز ")
+    ):
+        if t.startswith("سرچ دیزر ") or t.startswith("دیزر "):
+            query = re.sub(r"^(سرچ دیزر|دیزر)\s+", "", t).strip()
+            search_fn, src_label = search_deezer_music, "Deezer"
+        elif t.startswith("سرچ آیتونز ") or t.startswith("آیتونز "):
+            query = re.sub(r"^(سرچ آیتونز|آیتونز)\s+", "", t).strip()
+            search_fn, src_label = search_itunes_music, "iTunes"
+        else:
+            query = re.sub(r"^(سرچ موزیک برینز|سرچ موزیک‌برینز|موزیک برینز|موزیک‌برینز)\s+", "", t).strip()
+            search_fn, src_label = search_musicbrainz_music, "MusicBrainz"
+
+        if not query:
+            return await reply("❌ نام آهنگ را بعد از دستور بنویسید.")
+
+        results = await asyncio.to_thread(search_fn, query)
+        if not results:
+            return await reply(f"❌ در {src_label} نتیجه‌ای پیدا نشد.")
+
+        player.last_search[user_guid] = results
+        msg = "\n".join([f"{r['id']}. {r['title']}\n{r['url']}" for r in results])
+        first = results[0]
+        await reply(
+            f"🔎 نتایج جست‌وجو ({src_label}):\n{msg}\n\n"
+            f"⏳ در حال دانلود و پخش نتیجه ۱: {first['title']} ...\n"
+            f"(برای پخش نتیجه دیگر، شماره آن را بفرستید.)"
+        )
+        try:
+            search_term = first.get("title") or query
+            track = await asyncio.to_thread(download_audio, search_term)
+            player.current = track
+            await play_track_file(
+                client,
+                chat_guid,
+                reply,
+                track.get("file"),
+                first.get("title") or track.get("title") or query,
+                track.get("duration") or first.get("duration") or 0,
+                source=src_label,
+            )
+        except Exception as e:
+            await reply(f"❌ خطا در پخش نتیجه جست‌وجو ({src_label}): {e}")
+
     elif t.startswith("سرچ موزیک ") or t.startswith("سرچ ") or t.startswith("خواننده "):
         query = re.sub(r"^(سرچ موزیک|سرچ|خواننده)\s+", "", t)
         results = await asyncio.to_thread(google_search_music, query)
