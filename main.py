@@ -222,13 +222,166 @@ async def restart_with_effects(client, chat_guid, reply):
     }
     return True
 
+
+import json
+import urllib.request
+import urllib.parse
+
+def is_youtube_url(text):
+    return bool(re.search(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", text or "", re.I))
+
+def is_spotify_url(text):
+    return bool(re.search(r"https?://open\.spotify\.com/[^\s]+", text or "", re.I))
+
+def extract_first_url(text):
+    m = re.search(r"https?://[^\s]+", text or "")
+    return m.group(0).strip() if m else None
+
+def resolve_spotify_title(spotify_url):
+    """استخراج نام آهنگ از لینک اسپاتیفای بدون نیاز به API Key"""
+    try:
+        oembed = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(spotify_url, safe="")
+        req = urllib.request.Request(oembed, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        title = (data.get("title") or "").strip()
+        if title:
+            return title
+    except Exception as e:
+        print("Spotify oEmbed error:", e, flush=True)
+
+    try:
+        req = urllib.request.Request(spotify_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r"<title>(.*?)</title>", html, re.I | re.S)
+        if m:
+            t = re.sub(r"\s*\|.*$", "", m.group(1)).strip()
+            t = t.replace(" - song and lyrics by ", " ").replace(" | Spotify", "").strip()
+            if t:
+                return t
+    except Exception as e:
+        print("Spotify HTML error:", e, flush=True)
+    return None
+
+
+def search_spotify_track(query):
+    """جست‌وجوی نام دقیق آهنگ در اسپاتیفای بدون نیاز به API Key"""
+    # روش ۱: جست‌وجو از طریق صفحه نتایج عمومی open.spotify.com
+    try:
+        search_url = "https://open.spotify.com/search/" + urllib.parse.quote(query)
+        req = urllib.request.Request(
+            search_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        # پیدا کردن اولین لینک track در پاسخ
+        m_track = re.search(r"https?://open\.spotify\.com/track/[A-Za-z0-9]+", html)
+        if not m_track:
+            m_rel = re.search(r"/track/([A-Za-z0-9]{15,30})", html)
+            if m_rel:
+                track_url = f"https://open.spotify.com/track/{m_rel.group(1)}"
+            else:
+                track_url = None
+        else:
+            track_url = m_track.group(0)
+        if track_url:
+            title = resolve_spotify_title(track_url)
+            if title:
+                return title, track_url
+    except Exception as e:
+        print("Spotify search page error:", e, flush=True)
+
+    # روش ۲: جست‌وجو از طریق DuckDuckGo HTML برای پیدا کردن لینک open.spotify.com/track
+    try:
+        ddg_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(f"site:open.spotify.com/track {query}")
+        req = urllib.request.Request(ddg_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m_url = re.search(r"open\.spotify\.com%2Ftrack%2F([A-Za-z0-9]+)", html)
+        if not m_url:
+            m_url = re.search(r"open\.spotify\.com/track/([A-Za-z0-9]+)", html)
+        if m_url:
+            track_url = f"https://open.spotify.com/track/{m_url.group(1)}"
+            title = resolve_spotify_title(track_url)
+            if title:
+                return title, track_url
+    except Exception as e:
+        print("Spotify DDG search error:", e, flush=True)
+
+    return None, None
+
+async def play_track_file(client, chat_guid, reply, file_path, title, duration=0, source="Rubika"):
+    """پخش یک فایل صوتی آماده در ویس‌چت با نوار پیشرفت آنلاین"""
+    await stop_playback(chat_guid)
+    player.current = {"title": title, "url": "", "duration": duration, "file": str(file_path)}
+    if client and file_path and os.path.exists(file_path):
+        try:
+            player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
+        except Exception as vc_err:
+            await reply(f"فایل آماده شد ولی خطا در پخش ویس‌چت: {vc_err}")
+
+        initial_text = build_progress_text(title, source, 0, duration, status="در حال پخش ▶️")
+        sent_msg = await reply(initial_text)
+        msg_id = sent_msg.get("message_id") if isinstance(sent_msg, dict) else getattr(sent_msg, "message_id", None)
+
+        if SEND_AUDIO_FILE.get(chat_guid, True) and source != "Rubika":
+            try:
+                await client.send_music(chat_guid, Path(file_path), caption=f"🎵 {title}")
+            except Exception as send_err:
+                print("Send Music Error:", send_err, flush=True)
+
+        progress_task = None
+        if msg_id:
+            progress_task = asyncio.create_task(
+                live_progress_updater(client, chat_guid, msg_id, title, source, duration)
+            )
+        ACTIVE_TASKS[chat_guid] = {
+            "player": player.vc_conn,
+            "progress_task": progress_task,
+            "msg_id": msg_id,
+            "start_time": time.time(),
+        }
+    else:
+        await reply(f"▶️ آماده پخش: {title}")
+
+async def fetch_replied_message(client, chat_guid, replied_msg_id):
+    """دریافت پیام ریپلای‌شده از روبیکا"""
+    if not client or not chat_guid or not replied_msg_id:
+        return None
+    try:
+        res = await client.get_messages_by_id(chat_guid, [str(replied_msg_id)])
+        data = to_plain_dict(res) or {}
+        msgs = data.get("messages") or data.get("data", {}).get("messages") or []
+        if msgs and isinstance(msgs[0], dict):
+            return msgs[0]
+    except Exception:
+        pass
+    try:
+        res = await client.get_messages(chat_guid, max_id=None, limit=30)
+        data = to_plain_dict(res) or {}
+        msgs = data.get("messages") or data.get("data", {}).get("messages") or []
+        for m in msgs:
+            if isinstance(m, dict) and str(m.get("message_id")) == str(replied_msg_id):
+                return m
+    except Exception:
+        pass
+    return None
+
+
 HELP_TEXT = """🎵 پخش و جست‌وجو
 ━━━━━━━━
 ┊سرچ + نام آهنگ
 ┊سرچ موزیک + عبارت
 ┊خواننده + نام خواننده
 ┊پخش + نام آهنگ
-┊پخش (ریپلای روی فایل)
+┊پخش (ریپلای روی فایل یا لینک)
+┊پخش + لینک یوتیوب / اسپاتیفای
+┊پخش از اسپاتیفای + نام آهنگ
 ┊موزیک رندوم
 ┊دانلود آهنگ
 ┊ارسال شماره نتیجه
@@ -373,20 +526,56 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     # ---------- پخش و جست‌وجو ----------
     elif t.startswith("سرچ موزیک ") or t.startswith("سرچ ") or t.startswith("خواننده "):
         query = re.sub(r"^(سرچ موزیک|سرچ|خواننده)\s+", "", t)
-        results = google_search_music(query)
+        results = await asyncio.to_thread(google_search_music, query)
         if not results:
             return await reply("❌ نتیجه‌ای پیدا نشد.")
         player.last_search[user_guid] = results
         msg = "\n".join([f"{r['id']}. {r['title']}\n{r['url']}" for r in results])
-        await reply(f"🔎 نتایج جست‌وجو:\n{msg}\n\nبرای پخش، شماره نتیجه را بفرستید.")
+        first = results[0]
+        await reply(
+            f"🔎 نتایج جست‌وجو:\n{msg}\n\n"
+            f"⏳ در حال دانلود و پخش نتیجه ۱: {first['title']} ...\n"
+            f"(برای پخش نتیجه دیگر، شماره آن را بفرستید.)"
+        )
+        try:
+            search_term = first.get("title") or query
+            src_name = first.get("source") or "YouTube"
+            track = await asyncio.to_thread(download_audio, search_term)
+            player.current = track
+            await play_track_file(
+                client,
+                chat_guid,
+                reply,
+                track.get("file"),
+                first.get("title") or track.get("title") or query,
+                track.get("duration") or first.get("duration") or 0,
+                source=src_name,
+            )
+        except Exception as e:
+            await reply(f"❌ خطا در پخش نتیجه جست‌وجو: {e}")
 
     elif t.isdigit() and user_guid in player.last_search:
         idx = int(t) - 1
         results = player.last_search[user_guid]
         if 0 <= idx < len(results):
             item = results[idx]
-            player.queue.append(item)
-            await reply(f"✅ به صف اضافه شد:\n{item['title']}")
+            await reply(f"⏳ در حال دانلود و پخش: {item['title']} ...")
+            try:
+                search_term = item.get("title") or item.get("url")
+                src_name = item.get("source") or "YouTube"
+                track = await asyncio.to_thread(download_audio, search_term)
+                player.current = track
+                await play_track_file(
+                    client,
+                    chat_guid,
+                    reply,
+                    track.get("file"),
+                    item.get("title") or track.get("title") or search_term,
+                    track.get("duration") or item.get("duration") or 0,
+                    source=src_name,
+                )
+            except Exception as e:
+                await reply(f"❌ خطا در پخش: {e}")
 
     elif t == "فایل آهنگ خاموش":
         SEND_AUDIO_FILE[chat_guid] = False
@@ -396,50 +585,115 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         SEND_AUDIO_FILE[chat_guid] = True
         await reply("🔊 ارسال فایل آهنگ در این گروه روشن شد.")
 
+    elif t == "پخش" and replied_msg:
+        await reply("⏳ در حال بررسی پیام ریپلای‌شده ...")
+        try:
+            rmsg = await fetch_replied_message(client, chat_guid, replied_msg)
+            if not rmsg:
+                await reply("❌ نتوانستم پیام ریپلای‌شده را دریافت کنم.")
+                return
+
+            file_inline = rmsg.get("file_inline")
+            if isinstance(file_inline, dict) and file_inline.get("file_id"):
+                dl_dir = Path("downloads")
+                dl_dir.mkdir(exist_ok=True)
+                orig_name = file_inline.get("file_name") or f"reply_{replied_msg}.mp3"
+                save_path = dl_dir / orig_name
+                try:
+                    await client.download(file_inline, save_as=str(save_path))
+                except Exception:
+                    await client.download_file(file_inline, str(save_path))
+                if not save_path.exists() or save_path.stat().st_size == 0:
+                    await reply("❌ خطا در دانلود فایل ریپلای‌شده.")
+                    return
+                title = Path(orig_name).stem
+                duration = int(file_inline.get("time") or 0)
+                await play_track_file(client, chat_guid, reply, save_path, title, duration, source="Rubika")
+                return
+
+            rtext = (rmsg.get("text") or "").strip()
+            if rtext:
+                url = extract_first_url(rtext)
+                if url and is_spotify_url(url):
+                    await reply("⏳ در حال استخراج نام آهنگ از اسپاتیفای ...")
+                    sp_title = await asyncio.to_thread(resolve_spotify_title, url)
+                    if not sp_title:
+                        await reply("❌ نتوانستم نام آهنگ را از لینک اسپاتیفای بخوانم.")
+                        return
+                    track = await asyncio.to_thread(download_audio, sp_title)
+                    player.current = track
+                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or sp_title, track.get("duration") or 0, source="Spotify")
+                    return
+                elif url and is_youtube_url(url):
+                    await reply("⏳ در حال دانلود از لینک یوتیوب ...")
+                    track = await asyncio.to_thread(download_audio, url)
+                    player.current = track
+                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source="YouTube")
+                    return
+                else:
+                    await reply(f"⏳ در حال جست‌وجو و دانلود: {rtext}")
+                    track = await asyncio.to_thread(download_audio, rtext)
+                    player.current = track
+                    source = "YouTube" if "youtube" in (track.get("url") or "") else "SoundCloud"
+                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or rtext, track.get("duration") or 0, source=source)
+                    return
+
+            await reply("❌ پیام ریپلای‌شده فایل صوتی یا لینک/متن قابل پخش ندارد.")
+        except Exception as e:
+            await reply(f"❌ خطا در پخش با ریپلای: {e}")
+
+    elif t.startswith("پخش از اسپاتیفای ") or t.startswith("پخش از استیفایی ") or t.startswith("اسپاتیفای "):
+        query = re.sub(r"^(پخش از اسپاتیفای|پخش از استیفایی|اسپاتیفای)\s+", "", t).strip()
+        if not query:
+            await reply("❌ نام آهنگ را بعد از دستور بنویسید.")
+            return
+        await reply(f"🔎 در حال جست‌وجو در اسپاتیفای: {query} ...")
+        try:
+            sp_title, sp_url = await asyncio.to_thread(search_spotify_track, query)
+            search_term = sp_title or query
+            if sp_title:
+                await reply(f"🎵 پیدا شد در اسپاتیفای: {sp_title}\n⏳ در حال دانلود و پخش ...")
+            else:
+                await reply(f"ℹ️ مستقیم در اسپاتیفای پیدا نشد، در حال جست‌وجوی «{query}» ...")
+            track = await asyncio.to_thread(download_audio, search_term)
+            player.current = track
+            await play_track_file(
+                client,
+                chat_guid,
+                reply,
+                track.get("file"),
+                sp_title or track.get("title") or query,
+                track.get("duration") or 0,
+                source="Spotify",
+            )
+        except Exception as e:
+            await reply(f"❌ خطا در پخش از اسپاتیفای: {e}")
+
     elif t.startswith("پخش "):
         query = t.replace("پخش ", "", 1).strip()
-        await reply(f"⏳ در حال جست‌وجو و دانلود: {query}")
         try:
-            await stop_playback(chat_guid)
-            track = download_audio(query)
-            player.queue.append(track)
-            player.current = player.queue.pop(0)
-            file_path = track.get("file")
-            title = player.current.get("title") or query
-            duration = player.current.get("duration") or 0
-            source = "YouTube" if "youtube" in (player.current.get("url") or "") else "SoundCloud"
-
-            if client and file_path and os.path.exists(file_path):
-                try:
-                    player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
-                except Exception as vc_err:
-                    await reply(f"دانلود شد ولی خطا در پخش ویس‌چت: {vc_err}")
-
-                # ارسال پیام نوار پیشرفت آنلاین
-                initial_text = build_progress_text(title, source, 0, duration, status="در حال پخش ▶️")
-                sent_msg = await reply(initial_text)
-                msg_id = sent_msg.get("message_id") if isinstance(sent_msg, dict) else getattr(sent_msg, "message_id", None)
-
-                # ارسال فایل آهنگ اگر گزینه روشن باشد (پیش‌فرض: روشن)
-                if SEND_AUDIO_FILE.get(chat_guid, True):
-                    try:
-                        await client.send_music(chat_guid, Path(file_path), caption=f"🎵 {title}")
-                    except Exception as send_err:
-                        print("Send Music Error:", send_err, flush=True)
-
-                progress_task = None
-                if msg_id:
-                    progress_task = asyncio.create_task(
-                        live_progress_updater(client, chat_guid, msg_id, title, source, duration)
-                    )
-                ACTIVE_TASKS[chat_guid] = {
-                    "player": player.vc_conn,
-                    "progress_task": progress_task,
-                    "msg_id": msg_id,
-                    "start_time": time.time(),
-                }
+            url = extract_first_url(query)
+            if url and is_spotify_url(url):
+                await reply("⏳ در حال استخراج نام آهنگ از لینک اسپاتیفای ...")
+                sp_title = await asyncio.to_thread(resolve_spotify_title, url)
+                if not sp_title:
+                    await reply("❌ نتوانستم نام آهنگ را از لینک اسپاتیفای استخراج کنم.")
+                    return
+                await reply(f"⏳ در حال دانلود: {sp_title}")
+                track = await asyncio.to_thread(download_audio, sp_title)
+                player.current = track
+                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or sp_title, track.get("duration") or 0, source="Spotify")
+            elif url and is_youtube_url(url):
+                await reply("⏳ در حال دانلود از لینک یوتیوب ...")
+                track = await asyncio.to_thread(download_audio, url)
+                player.current = track
+                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source="YouTube")
             else:
-                await reply(f"▶️ آماده پخش: {title}")
+                await reply(f"⏳ در حال جست‌وجو و دانلود: {query}")
+                track = await asyncio.to_thread(download_audio, query)
+                player.current = track
+                source = "YouTube" if "youtube" in (track.get("url") or "") else "SoundCloud"
+                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or query, track.get("duration") or 0, source=source)
         except Exception as e:
             await reply(f"❌ خطا در دانلود: {e}")
 
