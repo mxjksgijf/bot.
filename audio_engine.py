@@ -25,6 +25,7 @@ def _base_ydl_opts():
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
     }
     cookie_file = _get_cookies_path()
     if cookie_file:
@@ -69,7 +70,7 @@ def download_audio(query_or_url, out_path=None):
 
     ydl_opts = _base_ydl_opts()
     ydl_opts.update({
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": outtmpl,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
