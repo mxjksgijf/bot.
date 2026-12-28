@@ -39,12 +39,16 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
 
     pot_url = os.getenv("POT_SERVER_URL", "").strip()
     if pot_url:
+        print(f"[DEBUG POT] POT_SERVER_URL loaded: {pot_url}", flush=True)
         extractor_args["youtubepot-bgutilhttp"] = {
             "base_url": [pot_url]
         }
+    else:
+        print("[DEBUG POT] POT_SERVER_URL is EMPTY or NOT SET!", flush=True)
 
     if extractor_args:
         opts["extractor_args"] = extractor_args
+        print(f"[DEBUG POT] extractor_args = {extractor_args}", flush=True)
 
     if use_cookies:
         _ensure_cookies_file()
