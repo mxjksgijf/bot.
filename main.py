@@ -483,7 +483,7 @@ if __name__ == "__main__":
 
                 for chat_guid in chats_to_check:
                     try:
-                        res = await client.get_messages(chat_guid, limit=5)
+                        res = await client.get_messages(chat_guid, max_id=None, limit=5)
                         data = to_plain_dict(res) or {}
                         msgs = data.get("messages") or data.get("data", {}).get("messages") or []
                         if not msgs:
