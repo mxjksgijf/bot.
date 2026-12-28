@@ -1,9 +1,11 @@
 import os
+import re
 import subprocess
+import urllib.parse
+import urllib.request
 import yt_dlp
 
 os.makedirs("downloads", exist_ok=True)
-
 
 COOKIES_FILE = "cookies.txt"
 
@@ -21,21 +23,91 @@ def _ensure_cookies_file():
             f.write(env_cookies + "\n")
 
 
-def _base_ydl_opts():
-    _ensure_cookies_file()
+def _base_ydl_opts(use_cookies=True, player_clients=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "noprogress": True,
     }
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-        opts["cookiefile"] = COOKIES_FILE
+    if player_clients:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": player_clients
+            }
+        }
+    if use_cookies:
+        _ensure_cookies_file()
+        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+            opts["cookiefile"] = COOKIES_FILE
     return opts
 
 
+def _web_search_google(query, max_results=5):
+    """جست‌وجو در کل گوگل (و در صورت محدودیت گوگل روی IP سرور، DuckDuckGo)."""
+    results = []
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    }
+
+    # ۱) جست‌وجوی مستقیم در گوگل
+    try:
+        g_url = f"https://www.google.com/search?q={urllib.parse.quote(query)}&num={max_results}"
+        req = urllib.request.Request(g_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        for m in re.finditer(r'href="/url\?q=(https?://[^"&]+)&amp;', html):
+            url = urllib.parse.unquote(m.group(1))
+            if any(skip in url for skip in ("google.com", "gstatic.com", "googleusercontent.com", "schema.org")):
+                continue
+            if not any(r["url"] == url for r in results):
+                results.append({"id": len(results) + 1, "title": query, "url": url, "duration": 0})
+            if len(results) >= max_results:
+                return results
+    except Exception as e:
+        print(f"Google Search Error: {e}", flush=True)
+
+    # ۲) Fallback جست‌وجوی وب با DuckDuckGo HTML
+    if not results:
+        try:
+            d_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+            req = urllib.request.Request(d_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+
+            for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S):
+                raw_href = m.group(1)
+                raw_title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+                if "uddg=" in raw_href:
+                    parsed = urllib.parse.parse_qs(urllib.parse.urlparse(raw_href).query)
+                    url = parsed.get("uddg", [raw_href])[0]
+                else:
+                    url = raw_href
+                if not url.startswith("http"):
+                    continue
+                if not any(r["url"] == url for r in results):
+                    results.append({
+                        "id": len(results) + 1,
+                        "title": raw_title or query,
+                        "url": url,
+                        "duration": 0,
+                    })
+                if len(results) >= max_results:
+                    return results
+        except Exception as e:
+            print(f"Fallback Web Search Error: {e}", flush=True)
+
+    return results
+
+
 def convert_video_to_mp3(video_path, mp3_path=None):
-    """تبدیل فایل ویدیو به MP3 با ffmpeg"""
+    """تبدیل فایل ویدیو/صدا به MP3 با ffmpeg"""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
         mp3_path = f"{base}.mp3"
@@ -43,8 +115,8 @@ def convert_video_to_mp3(video_path, mp3_path=None):
     cmd = [
         "ffmpeg", "-y",
         "-i", video_path,
-        "-vn",           # حذف تصویر ویدیو
-        "-ab", "192k",   # کیفیت صدا
+        "-vn",
+        "-ab", "192k",
         "-ar", "44100",
         mp3_path,
     ]
@@ -53,67 +125,63 @@ def convert_video_to_mp3(video_path, mp3_path=None):
 
 
 def google_search_music(query, max_results=5):
-    """جست‌وجوی آهنگ در یوتیوب با yt-dlp"""
-    results = []
-    search_query = f"ytsearch{max_results}:{query}"
-    ydl_opts = _base_ydl_opts()
-    ydl_opts.update({
-        "extract_flat": True,
-        "skip_download": True,
-    })
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(search_query, download=False)
-            entries = info.get("entries") or [] if isinstance(info, dict) else []
-            for i, entry in enumerate(entries, start=1):
-                if not isinstance(entry, dict):
-                    continue
-                vid_id = entry.get("id")
-                url = entry.get("url") or entry.get("webpage_url")
-                if url and not url.startswith("http"):
-                    url = f"https://www.youtube.com/watch?v={url}"
-                elif not url and vid_id:
-                    url = f"https://www.youtube.com/watch?v={vid_id}"
-                title = entry.get("title") or query
-                if url:
-                    results.append({
-                        "id": i,
-                        "title": title,
-                        "url": url,
-                        "duration": entry.get("duration") or 0,
-                    })
-    except Exception as e:
-        print("YouTube Search Error:", e, flush=True)
-    return results
+    """دستور سرچ: فقط در گوگل جست‌وجو می‌کند (و اگر گوگل محدود بود با DuckDuckGo)."""
+    return _web_search_google(query, max_results=max_results)
 
 
 def download_audio(query_or_url, out_path=None):
-    """فقط دانلود ویدیو/صدا از یوتیوب و تبدیل به MP3 (بدون وب‌سرویس و بدون ساندکلاد)"""
+    """دستور پخش: جست‌وجو و دانلود از یوتیوب (اول با کوکی، در صورت خطا بدون کوکی)
+    و تبدیل فیلم/فایل به MP3 و حذف فایل اولیه.
+    """
     target = (
         query_or_url
         if query_or_url.startswith(("http://", "https://"))
         else f"ytsearch1:{query_or_url}"
     )
 
-    ydl_opts = _base_ydl_opts()
-    ydl_opts.update({
-        "format": "bestaudio/best",
-        "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
-    })
+    # اول تلاش برای گرفتن ویدیوی mp4 (برای تبدیل به موزیک)، سپس bestaudio/best
+    attempts = [
+        (True, None, "best[ext=mp4]/bestaudio/best"),
+        (True, ["mweb", "tv", "android"], "best[ext=mp4]/bestaudio/best"),
+        (False, None, "best[ext=mp4]/bestaudio/best"),
+        (False, ["android", "tv", "mweb"], "best[ext=mp4]/bestaudio/best"),
+    ]
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target, download=True)
-        if isinstance(info, dict) and "entries" in info:
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
-            info = entries[0]
+    info = None
+    video_path = None
+    last_error = None
 
-        video_path = ydl.prepare_filename(info)
-        vid_id = info.get("id", "music")
-        title = info.get("title") or query_or_url
-        url = info.get("webpage_url") or query_or_url
-        duration = info.get("duration") or 0
+    for use_cookies, clients, fmt in attempts:
+        ydl_opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients)
+        ydl_opts.update({
+            "format": fmt,
+            "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
+        })
+        label = f"cookies={use_cookies}, clients={clients or 'default'}"
+        try:
+            print(f"Trying YouTube yt-dlp ({label}) on {target}...", flush=True)
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                extracted = ydl.extract_info(target, download=True)
+                if isinstance(extracted, dict) and "entries" in extracted:
+                    entries = [e for e in (extracted.get("entries") or []) if e]
+                    if not entries:
+                        raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
+                    extracted = entries[0]
+                video_path = ydl.prepare_filename(extracted)
+                info = extracted
+            print(f"YouTube yt-dlp OK ({label})", flush=True)
+            break
+        except Exception as e:
+            last_error = e
+            print(f"YouTube yt-dlp failed ({label}): {e}", flush=True)
+
+    if info is None or not video_path:
+        raise last_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
+
+    vid_id = info.get("id", "music")
+    title = info.get("title") or query_or_url
+    url = info.get("webpage_url") or query_or_url
+    duration = info.get("duration") or 0
 
     dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
     mp3_path = convert_video_to_mp3(video_path, dest_mp3)
