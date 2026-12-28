@@ -691,6 +691,7 @@ if __name__ == "__main__":
 
             text = getattr(update, "raw_text", None) or getattr(update, "text", None)
             author = getattr(update, "author_guid", None) or getattr(update, "author_object_guid", None)
+            print(f"MSG | author={author} | text={text}")
             if text:
                 await handle_command(
                     reply=update.reply,
