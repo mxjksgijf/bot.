@@ -3,3 +3,6 @@ yt-dlp
 googlesearch-python
 requests
 aiohttp
+rubpy
+requests
+aiortc
