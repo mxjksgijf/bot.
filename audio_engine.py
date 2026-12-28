@@ -68,7 +68,7 @@ def google_search_music(query, max_results=5):
 
 
 def download_audio(query_or_url, out_path=None):
-    """فقط دانلود ویدیو از یوتیوب و تبدیل به MP3 (بدون ساندکلاد)"""
+    """فقط دانلود ویدیو از یوتیوب و تبدیل به MP3 (بدون وب‌سرویس و بدون ساندکلاد)"""
     target = (
         query_or_url
         if query_or_url.startswith(("http://", "https://"))
@@ -81,7 +81,6 @@ def download_audio(query_or_url, out_path=None):
         "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
     })
 
-    # اگر cookies.txt موجود باشد، استفاده می‌شود
     cookies_file = "cookies.txt"
     if os.path.exists(cookies_file) and os.path.getsize(cookies_file) > 0:
         ydl_opts["cookiefile"] = cookies_file
