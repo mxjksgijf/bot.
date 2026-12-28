@@ -10,17 +10,6 @@ from audio_engine import google_search_music, download_audio
 logging.basicConfig(level=logging.INFO)
 
 db = Database()
-BOT_OWNER_GUID = os.getenv("CREATOR_GUID", os.getenv("OWNER_GUID", "U0HZiTa0fea1fad0451d56141e797be9")).strip() or "U0HZiTa0fea1fad0451d56141e797be9"
-
-def is_owner(user_guid):
-    if not user_guid:
-        return False
-    if BOT_OWNER_GUID and user_guid == BOT_OWNER_GUID:
-        return True
-    try:
-        return db.is_owner(user_guid)
-    except Exception:
-        return False
 
 class PlayerState:
     def __init__(self):
@@ -161,7 +150,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     start_time = time.time()
 
     # اگر ربات خاموش است فقط مالک می‌تواند آن را روشن کند
-    if not db.data.get("active", True) and not (is_owner(user_guid) and t in ["فعال", "روشن", "تغییر وضعیت"]):
+    if not db.data["active"] and not (db.is_owner(user_guid) and t in ["فعال", "روشن", "تغییر وضعیت"]):
         return
 
     # ---------- اطلاعات ----------
@@ -179,7 +168,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         )
     elif t == "مقام من":
         role = (
-            "مالک 👑" if is_owner(user_guid)
+            "مالک 👑" if db.is_owner(user_guid)
             else "ادمین 🛡" if db.is_admin(user_guid)
             else "ویژه ⭐" if db.is_vip(user_guid)
             else "کاربر عادی"
@@ -423,115 +412,59 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         await reply(f"🎤 دستور «{t}» دریافت شد.")
 
     # ---------- دستورات مالک و ادمین ----------
-    elif t == "تغییر وضعیت" and is_owner(user_guid):
+    elif t == "تغییر وضعیت" and db.is_admin(user_guid):
         db.data["active"] = not db.data["active"]
         db.save()
         await reply(f"وضعیت ربات تغییر کرد: {'فعال' if db.data['active'] else 'غیرفعال'}")
-    elif t in ["فعال", "روشن"] and is_owner(user_guid):
+    elif t in ["فعال", "روشن"] and db.is_owner(user_guid):
         db.data["active"] = True
         db.save()
         await reply("ربات فعال (روشن) شد ✅")
-    elif t in ["غیرفعال", "خاموش"] and is_owner(user_guid):
+    elif t in ["غیرفعال", "خاموش"] and db.is_owner(user_guid):
         db.data["active"] = False
         db.save()
         await reply("ربات غیرفعال (خاموش) شد ❌")
-    elif t == "تنظیم تارگت" and is_owner(user_guid):
+    elif t == "تنظیم تارگت" and db.is_owner(user_guid):
         db.data["target_group"] = chat_guid
         db.save()
         await reply("🎯 این گروه به عنوان تارگت تنظیم شد.")
-    elif t == "تارگت من" and is_owner(user_guid):
+    elif t == "تارگت من" and db.is_owner(user_guid):
         await reply(f"تارگت فعلی: {db.data['target_group']}")
     elif t == "لیست ادمین" and db.is_admin(user_guid):
         await reply("🛡 ادمین‌ها:\n" + ("\n".join(db.data["admins"]) or "خالی"))
-    elif t == "لیست ویژه" and is_owner(user_guid):
+    elif t == "لیست ویژه" and db.is_owner(user_guid):
         await reply("⭐ ویژه:\n" + ("\n".join(db.data["vips"]) or "خالی"))
-    elif t == "ویس روشن" and is_owner(user_guid):
+    elif t == "ویس روشن" and db.is_owner(user_guid):
         db.data["owner_voice"]["enabled"] = True
         db.save()
         await reply("ویس مالک روشن شد.")
-    elif t == "ویس خاموش" and is_owner(user_guid):
+    elif t == "ویس خاموش" and db.is_owner(user_guid):
         db.data["owner_voice"]["enabled"] = False
         db.save()
         await reply("ویس مالک خاموش شد.")
 
 if __name__ == "__main__":
-    import asyncio
-    from rubpy import Client
+    from rubpy import Client, filters
 
     session_name = os.getenv("SESSION_NAME", "music_bot")
-    TARGET_GROUP_GUID = os.getenv("TARGET_GROUP_GUID", "").strip()
+    client = Client(name=session_name)
 
-    async def poll_loop(client):
-        last_ids = {}
-        print("Bot is running in HTTP Polling mode (no WebSocket)...", flush=True)
-        while True:
-            try:
-                chats_to_check = []
-                if TARGET_GROUP_GUID:
-                    chats_to_check.append(TARGET_GROUP_GUID)
-                elif db.data.get("target_group"):
-                    chats_to_check.append(db.data["target_group"])
-                else:
-                    chats_res = await client.get_chats()
-                    chats_data = to_plain_dict(chats_res) or {}
-                    chat_list = chats_data.get("chats") or chats_data.get("data", {}).get("chats") or []
-                    for ch in chat_list[:5]:
-                        if isinstance(ch, dict):
-                            og = ch.get("object_guid")
-                            if og and str(og).startswith("g0"):
-                                chats_to_check.append(og)
+    @client.on_message_updates(filters.text)
+    async def on_message(update):
+        try:
+            text = getattr(update, "raw_text", None) or getattr(update, "text", None)
+            author = getattr(update, "author_guid", None) or getattr(update, "author_object_guid", None)
+            if text:
+                await handle_command(
+                    reply=update.reply,
+                    text=text,
+                    user_guid=author,
+                    replied_msg=getattr(update, "reply_message_id", None),
+                    chat_guid=getattr(update, "object_guid", None),
+                    client=client
+                )
+        except Exception as e:
+            print("❌ خطا در پردازش پیام:", e)
 
-                for chat_guid in chats_to_check:
-                    try:
-                        res = await client.get_messages(chat_guid, max_id=None, limit=5)
-                        data = to_plain_dict(res) or {}
-                        msgs = data.get("messages") or data.get("data", {}).get("messages") or []
-                        if not msgs:
-                            continue
-
-                        if chat_guid not in last_ids:
-                            mids = [str(m.get("message_id")) for m in msgs if isinstance(m, dict) and m.get("message_id")]
-                            if mids:
-                                last_ids[chat_guid] = max(mids, key=lambda x: int(x) if x.isdigit() else 0)
-                            continue
-
-                        for msg in reversed(msgs):
-                            if not isinstance(msg, dict):
-                                continue
-                            mid = str(msg.get("message_id", ""))
-                            if not mid:
-                                continue
-                            prev = last_ids[chat_guid]
-                            is_newer = (int(mid) > int(prev)) if (mid.isdigit() and prev.isdigit()) else (mid != prev)
-                            if is_newer:
-                                last_ids[chat_guid] = mid
-                                text = msg.get("text")
-                                author = msg.get("author_object_guid") or msg.get("author_guid")
-                                print(f"MSG | chat={chat_guid} | author={author} | text={text}", flush=True)
-                                if text:
-                                    async def make_reply(cg, reply_to):
-                                        async def _reply(content):
-                                            return await client.send_message(cg, content, reply_to_message_id=reply_to)
-                                        return _reply
-                                    reply_fn = await make_reply(chat_guid, mid)
-                                    await handle_command(
-                                        reply=reply_fn,
-                                        text=text,
-                                        user_guid=author,
-                                        replied_msg=msg.get("reply_to_message_id"),
-                                        chat_guid=chat_guid,
-                                        client=client
-                                    )
-                    except Exception as chat_err:
-                        print(f"⚠️ خطا در خواندن پیام‌های {chat_guid}: {chat_err}", flush=True)
-
-            except Exception as e:
-                print(f"⚠️ خطا در polling: {e}", flush=True)
-
-            await asyncio.sleep(2)
-
-    async def main():
-        async with Client(name=session_name) as client:
-            await poll_loop(client)
-
-    asyncio.run(main())
+    print("Bot is running...")
+    client.run()
