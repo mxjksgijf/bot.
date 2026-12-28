@@ -8,10 +8,8 @@ from database import Database
 from audio_engine import google_search_music, download_audio
 
 logging.basicConfig(level=logging.INFO)
-logging.getLogger("rubpy.network").setLevel(logging.ERROR)
 
 db = Database()
-BOT_CREATOR_GUID = os.getenv("CREATOR_GUID", os.getenv("OWNER_GUID", "U0HZiTa0fea1fad0451d56141e797be9")).strip() or "U0HZiTa0fea1fad0451d56141e797be9"
 
 class PlayerState:
     def __init__(self):
@@ -65,13 +63,10 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊بیس / تریبل + عدد (۰ تا ۱۰۰)
 ┊ریست صدا
 
-📁 لیست شخصی (پلی‌لیست)
+📁 لیست شخصی
 ━━━━━━━━
-┊پخش (ریپلای روی آهنگ یا فایل)
-┊افزودن به پلی لیست / پلی لیست (ریپلای)
 ┊لیست ۱ تا ۳ (ریپلای روی آهنگ)
-┊نمایش لیست / پلی لیست من
-┊پخش شماره + عدد (مثلاً: پخش شماره 1)
+┊نمایش لیست
 ┊پخش لیست + شماره
 ┊پاک لیست + شماره
 
@@ -93,20 +88,11 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊وضعیت | اشتراک | پینگ
 ┊مقام من | سازنده | راهنما
 
-💎 دستورات سازنده
-━━━━━━━━
-┊افزودن مالک (ریپلای)
-┊حذف مالک (ریپلای)
-┊لیست مالک
-
-👑 دستورات سازنده و مالک
+👑 دستورات مالک
 ━━━━━━━━
 ┊فعال | روشن | غیرفعال | خاموش
 ┊تغییر وضعیت
 ┊تنظیم تارگت | تارگت من
-┊افزودن ویژه / اجازه پخش (ریپلای)
-┊حذف ویژه / لغو اجازه (ریپلای)
-┊افزودن ادمین / حذف ادمین (ریپلای)
 ┊لیست ویژه | لیست ادمین"""
 
 def fa_to_en_digits(text):
@@ -121,96 +107,6 @@ def to_plain_dict(obj):
         return td() if callable(td) else td
     if hasattr(obj, "original_update") and isinstance(obj.original_update, dict):
         return obj.original_update
-    return None
-
-def is_creator_safe(user_guid):
-    """بررسی اینکه کاربر سازنده اصلی ربات است یا نه"""
-    if not user_guid:
-        return False
-    if BOT_CREATOR_GUID and user_guid == BOT_CREATOR_GUID:
-        return True
-    try:
-        return db.is_owner(user_guid)
-    except Exception:
-        return False
-
-def is_owner_safe(user_guid):
-    """سازنده و افرادی که به مقام مالک ارتقا یافته‌اند"""
-    if not user_guid:
-        return False
-    if is_creator_safe(user_guid):
-        return True
-    return user_guid in db.data.get("co_owners", [])
-
-def is_admin_safe(user_guid):
-    if not user_guid:
-        return False
-    if is_owner_safe(user_guid):
-        return True
-    try:
-        return db.is_admin(user_guid)
-    except Exception:
-        return False
-
-def is_vip_safe(user_guid):
-    if not user_guid:
-        return False
-    if is_admin_safe(user_guid):
-        return True
-    try:
-        return db.is_vip(user_guid)
-    except Exception:
-        return False
-
-def can_use_bot(user_guid):
-    """فقط سازنده، مالک‌ها، ادمین‌ها و کاربران ویژه (مجاز) می‌توانند دستور پخش بدهند"""
-    return is_creator_safe(user_guid) or is_owner_safe(user_guid) or is_admin_safe(user_guid) or is_vip_safe(user_guid)
-
-async def get_replied_author_guid(client, chat_guid, reply_message_id):
-    """استخراج آیدی نویسنده پیامی که روی آن ریپلای شده است"""
-    if not (client and chat_guid and reply_message_id):
-        return None
-    try:
-        res = await client.get_messages_by_id(chat_guid, [reply_message_id])
-        data = to_plain_dict(res)
-        if isinstance(data, dict):
-            msgs = data.get("messages") or data.get("data", {}).get("messages") or []
-            if msgs and isinstance(msgs[0], dict):
-                return msgs[0].get("author_object_guid") or msgs[0].get("author_guid")
-    except Exception as e:
-        print("Error fetching replied message author:", e)
-    return None
-
-async def download_replied_audio(client, chat_guid, reply_message_id):
-    """دریافت و دانلود فایل صوتی/موزیک از پیام ریپلای‌شده"""
-    if not (client and chat_guid and reply_message_id):
-        return None
-    try:
-        res = await client.get_messages_by_id(chat_guid, [reply_message_id])
-        data = to_plain_dict(res) or {}
-        msgs = data.get("messages") or data.get("data", {}).get("messages") or []
-        if not msgs:
-            return None
-        msg_obj = msgs[0] if isinstance(msgs[0], dict) else to_plain_dict(msgs[0]) or {}
-        file_inline = msg_obj.get("file_inline")
-        if not isinstance(file_inline, dict):
-            return None
-        file_name = file_inline.get("file_name") or f"replied_{reply_message_id}.mp3"
-        os.makedirs("downloads", exist_ok=True)
-        out_path = os.path.join("downloads", re.sub(r'[\\/*?:"<>|]+', "_", file_name)[:80])
-        # تلاش برای دانلود با متدهای رایج rubpy
-        if hasattr(client, "download"):
-            await client.download(msg_obj, save_as=out_path)
-        elif hasattr(client, "download_media"):
-            await client.download_media(msg_obj, save_as=out_path)
-        else:
-            raw = await client.get_file(file_inline)
-            with open(out_path, "wb") as f:
-                f.write(raw)
-        if os.path.exists(out_path):
-            return {"title": file_name, "file": out_path, "url": None, "duration": file_inline.get("time", 0)}
-    except Exception as e:
-        print("Error downloading replied audio:", e)
     return None
 
 def find_key_recursive(data, target_keys):
@@ -253,73 +149,8 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     t = fa_to_en_digits(text.strip())
     start_time = time.time()
 
-    # اطمینان از وجود لیست‌های مقام‌ها در دیتابیس
-    db.data.setdefault("co_owners", [])
-    db.data.setdefault("admins", [])
-    db.data.setdefault("vips", [])
-
-    # اگر ربات خاموش است فقط سازنده یا مالک می‌تواند آن را روشن کند
-    if not db.data.get("active", True) and not (is_owner_safe(user_guid) and t in ["فعال", "روشن", "تغییر وضعیت"]):
-        return
-
-    # ---------- مدیریت مالک با ریپلای (فقط سازنده) ----------
-    if t in ["افزودن مالک", "حذف مالک"]:
-        if not is_creator_safe(user_guid):
-            return
-        if not replied_msg:
-            return await reply("⚠️ لطفاً روی پیام کاربر مورد نظر ریپلای بزنید.")
-        target_guid = await get_replied_author_guid(client, chat_guid, replied_msg)
-        if not target_guid:
-            return await reply("❌ نتوانستم آیدی کاربر را از پیام ریپلای‌شده پیدا کنم.")
-
-        if t == "افزودن مالک":
-            if target_guid not in db.data["co_owners"]:
-                db.data["co_owners"].append(target_guid)
-                db.save()
-            return await reply(f"👑 کاربر به مقام مالک ارتقا یافت.\n`{target_guid}`")
-
-        elif t == "حذف مالک":
-            if target_guid in db.data["co_owners"]:
-                db.data["co_owners"].remove(target_guid)
-                db.save()
-            return await reply("🗑 کاربر از مقام مالک حذف شد.")
-
-    # ---------- مدیریت ویژه و ادمین با ریپلای (سازنده و مالک) ----------
-    if t in ["افزودن ویژه", "اجازه پخش", "حذف ویژه", "لغو اجازه", "افزودن ادمین", "حذف ادمین"]:
-        if not is_owner_safe(user_guid):
-            return
-        if not replied_msg:
-            return await reply("⚠️ لطفاً روی پیام کاربر مورد نظر ریپلای بزنید.")
-        target_guid = await get_replied_author_guid(client, chat_guid, replied_msg)
-        if not target_guid:
-            return await reply("❌ نتوانستم آیدی کاربر را از پیام ریپلای‌شده پیدا کنم.")
-
-        if t in ["افزودن ویژه", "اجازه پخش"]:
-            if target_guid not in db.data["vips"]:
-                db.data["vips"].append(target_guid)
-                db.save()
-            return await reply(f"✅ کاربر به لیست مجاز پخش (ویژه) اضافه شد.\n`{target_guid}`")
-
-        elif t in ["حذف ویژه", "لغو اجازه"]:
-            if target_guid in db.data["vips"]:
-                db.data["vips"].remove(target_guid)
-                db.save()
-            return await reply("🗑 دسترسی پخش این کاربر لغو شد.")
-
-        elif t == "افزودن ادمین":
-            if target_guid not in db.data["admins"]:
-                db.data["admins"].append(target_guid)
-                db.save()
-            return await reply(f"🛡 کاربر به لیست ادمین‌ها اضافه شد.\n`{target_guid}`")
-
-        elif t == "حذف ادمین":
-            if target_guid in db.data["admins"]:
-                db.data["admins"].remove(target_guid)
-                db.save()
-            return await reply("🗑 کاربر از لیست ادمین‌ها حذف شد.")
-
-    # ---------- قفل کردن دستورات روی سازنده، مالک، ادمین و افراد مجاز ----------
-    if not can_use_bot(user_guid):
+    # اگر ربات خاموش است فقط مالک می‌تواند آن را روشن کند
+    if not db.data["active"] and not (db.is_owner(user_guid) and t in ["فعال", "روشن", "تغییر وضعیت"]):
         return
 
     # ---------- اطلاعات ----------
@@ -329,7 +160,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         ms = int((time.time() - start_time) * 1000)
         await reply(f"🏓 پینگ: {ms} میلی‌ثانیه")
     elif t == "وضعیت":
-        status = "روشن ✅" if db.data.get("active", True) else "خاموش ❌"
+        status = "روشن ✅" if db.data["active"] else "خاموش ❌"
         await reply(
             f"وضعیت ربات: {status}\n"
             f"آهنگ در حال پخش: {player.current['title'] if player.current else 'ندارد'}\n"
@@ -337,10 +168,9 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         )
     elif t == "مقام من":
         role = (
-            "سازنده 💎" if is_creator_safe(user_guid)
-            else "مالک 👑" if is_owner_safe(user_guid)
-            else "ادمین 🛡" if is_admin_safe(user_guid)
-            else "ویژه ⭐" if is_vip_safe(user_guid)
+            "مالک 👑" if db.is_owner(user_guid)
+            else "ادمین 🛡" if db.is_admin(user_guid)
+            else "ویژه ⭐" if db.is_vip(user_guid)
             else "کاربر عادی"
         )
         await reply(f"مقام شما: {role}")
@@ -366,43 +196,6 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             item = results[idx]
             player.queue.append(item)
             await reply(f"✅ به صف اضافه شد:\n{item['title']}")
-
-    elif t == "پخش" and replied_msg:
-        await reply("⏳ در حال دریافت فایل از پیام ریپلای‌شده...")
-        track = await download_replied_audio(client, chat_guid, replied_msg)
-        if not track:
-            return await reply("❌ فایلی در پیام ریپلای‌شده پیدا نشد یا در دانلود خطا رخ داد.")
-        player.current = track
-        file_path = track.get("file")
-        if client and file_path and os.path.exists(file_path):
-            try:
-                player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
-                await reply(f"▶️ در حال پخش در ویس‌چت: {track['title']}")
-            except Exception as vc_err:
-                await reply(f"دانلود شد ولی خطا در پخش ویس‌چت: {vc_err}")
-        else:
-            await reply(f"▶️ آماده پخش: {track['title']}")
-
-    elif t.startswith("پخش شماره "):
-        nums = re.findall(r"\d+", t)
-        if not nums:
-            return await reply("⚠️ شماره آهنگ را وارد کنید (مثلاً: پخش شماره 1).")
-        idx = int(nums[0]) - 1
-        user_pl = db.data["playlists"].setdefault(user_guid, {"1": [], "2": [], "3": [], "default": []})
-        items = user_pl.get("default", [])
-        if idx < 0 or idx >= len(items):
-            return await reply(f"❌ شماره {idx + 1} در پلی‌لیست شما وجود ندارد.")
-        item = items[idx]
-        file_path = item.get("file") if isinstance(item, dict) else None
-        title = item.get("title", "آهنگ") if isinstance(item, dict) else str(item)
-        if not file_path or not os.path.exists(file_path):
-            return await reply(f"❌ فایل آهنگ «{title}» روی سرور پیدا نشد.")
-        player.current = item
-        try:
-            player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
-            await reply(f"▶️ در حال پخش شماره {idx + 1}: {title}")
-        except Exception as vc_err:
-            await reply(f"❌ خطا در پخش ویس‌چت: {vc_err}")
 
     elif t.startswith("پخش "):
         query = t.replace("پخش ", "", 1).strip()
@@ -525,32 +318,17 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         player.volume, player.speed, player.bass, player.treble = 100, 1.0, 0, 0
         await reply("♻️ تنظیمات صدا به حالت پیش‌فرض بازگشت.")
 
-    # ---------- لیست شخصی (پلی‌لیست) ----------
-    elif t in ["افزودن به پلی لیست", "افزودن پلی لیست", "پلی لیست", "رسولی"] and replied_msg:
-        await reply("⏳ در حال دانلود و افزودن به پلی‌لیست...")
-        track = await download_replied_audio(client, chat_guid, replied_msg)
-        if not track:
-            return await reply("❌ فایلی در پیام ریپلای‌شده پیدا نشد یا خطا در دانلود.")
-        user_pl = db.data["playlists"].setdefault(user_guid, {"1": [], "2": [], "3": [], "default": []})
-        user_pl.setdefault("default", []).append(track)
-        db.save()
-        num = len(user_pl["default"])
-        await reply(f"✅ به پلی‌لیست اضافه شد!\nشماره: {num}\nنام: {track['title']}\n\nبرای پخش بفرستید: پخش شماره {num}")
+    # ---------- لیست شخصی ----------
     elif t in ["لیست 1", "لیست 2", "لیست 3"] and replied_msg:
         slot = t.split()[1]
-        user_pl = db.data["playlists"].setdefault(user_guid, {"1": [], "2": [], "3": [], "default": []})
+        user_pl = db.data["playlists"].setdefault(user_guid, {"1": [], "2": [], "3": []})
         user_pl[slot].append(str(replied_msg))
         db.save()
         await reply(f"📁 به لیست {slot} اضافه شد.")
-    elif t in ["نمایش لیست", "پلی لیست من"]:
-        user_pl = db.data["playlists"].get(user_guid, {"1": [], "2": [], "3": [], "default": []})
-        default_list = user_pl.get("default", [])
-        if default_list:
-            lines = [f"{i+1}. {x['title'] if isinstance(x, dict) else x}" for i, x in enumerate(default_list)]
-            await reply("📂 پلی‌لیست شما:\n" + "\n".join(lines) + "\n\nبرای پخش: پخش شماره 1")
-        else:
-            msg = "\n".join([f"لیست {k}: {len(v)} آهنگ" for k, v in user_pl.items() if k != "default"])
-            await reply(f"📂 لیست‌های شما:\n{msg}\n(پلی‌لیست پیش‌فرض خالی است)")
+    elif t == "نمایش لیست":
+        user_pl = db.data["playlists"].get(user_guid, {"1": [], "2": [], "3": []})
+        msg = "\n".join([f"لیست {k}: {len(v)} آهنگ" for k, v in user_pl.items()])
+        await reply(f"📂 لیست‌های شما:\n{msg}")
     elif t.startswith("پاک لیست "):
         slot = t.split()[-1]
         if slot in ["1", "2", "3"]:
@@ -633,37 +411,35 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     elif t in ["میوت همه", "آنمیوت همه"]:
         await reply(f"🎤 دستور «{t}» دریافت شد.")
 
-    # ---------- دستورات سازنده، مالک و ادمین ----------
-    elif t == "تغییر وضعیت" and is_admin_safe(user_guid):
-        db.data["active"] = not db.data.get("active", True)
+    # ---------- دستورات مالک و ادمین ----------
+    elif t == "تغییر وضعیت" and db.is_admin(user_guid):
+        db.data["active"] = not db.data["active"]
         db.save()
         await reply(f"وضعیت ربات تغییر کرد: {'فعال' if db.data['active'] else 'غیرفعال'}")
-    elif t in ["فعال", "روشن"] and is_owner_safe(user_guid):
+    elif t in ["فعال", "روشن"] and db.is_owner(user_guid):
         db.data["active"] = True
         db.save()
         await reply("ربات فعال (روشن) شد ✅")
-    elif t in ["غیرفعال", "خاموش"] and is_owner_safe(user_guid):
+    elif t in ["غیرفعال", "خاموش"] and db.is_owner(user_guid):
         db.data["active"] = False
         db.save()
         await reply("ربات غیرفعال (خاموش) شد ❌")
-    elif t == "تنظیم تارگت" and is_owner_safe(user_guid):
+    elif t == "تنظیم تارگت" and db.is_owner(user_guid):
         db.data["target_group"] = chat_guid
         db.save()
         await reply("🎯 این گروه به عنوان تارگت تنظیم شد.")
-    elif t == "تارگت من" and is_owner_safe(user_guid):
-        await reply(f"تارگت فعلی: {db.data.get('target_group')}")
-    elif t == "لیست مالک" and is_creator_safe(user_guid):
-        await reply("👑 مالک‌ها:\n" + ("\n".join(db.data["co_owners"]) or "خالی"))
-    elif t == "لیست ادمین" and is_admin_safe(user_guid):
+    elif t == "تارگت من" and db.is_owner(user_guid):
+        await reply(f"تارگت فعلی: {db.data['target_group']}")
+    elif t == "لیست ادمین" and db.is_admin(user_guid):
         await reply("🛡 ادمین‌ها:\n" + ("\n".join(db.data["admins"]) or "خالی"))
-    elif t == "لیست ویژه" and is_owner_safe(user_guid):
+    elif t == "لیست ویژه" and db.is_owner(user_guid):
         await reply("⭐ ویژه:\n" + ("\n".join(db.data["vips"]) or "خالی"))
-    elif t == "ویس روشن" and is_owner_safe(user_guid):
-        db.data.setdefault("owner_voice", {})["enabled"] = True
+    elif t == "ویس روشن" and db.is_owner(user_guid):
+        db.data["owner_voice"]["enabled"] = True
         db.save()
         await reply("ویس مالک روشن شد.")
-    elif t == "ویس خاموش" and is_owner_safe(user_guid):
-        db.data.setdefault("owner_voice", {})["enabled"] = False
+    elif t == "ویس خاموش" and db.is_owner(user_guid):
+        db.data["owner_voice"]["enabled"] = False
         db.save()
         await reply("ویس مالک خاموش شد.")
 
@@ -675,23 +451,9 @@ if __name__ == "__main__":
 
     @client.on_message_updates(filters.text)
     async def on_message(update):
-        global BOT_CREATOR_GUID
         try:
-            if not BOT_CREATOR_GUID:
-                try:
-                    me = await client.get_me()
-                    me_dict = to_plain_dict(me) or {}
-                    BOT_CREATOR_GUID = (
-                        me_dict.get("user", {}).get("user_guid")
-                        or me_dict.get("user_guid")
-                        or getattr(me, "user_guid", None)
-                    )
-                except Exception:
-                    pass
-
             text = getattr(update, "raw_text", None) or getattr(update, "text", None)
             author = getattr(update, "author_guid", None) or getattr(update, "author_object_guid", None)
-            print(f"MSG | author={author} | text={text}")
             if text:
                 await handle_command(
                     reply=update.reply,
@@ -704,13 +466,5 @@ if __name__ == "__main__":
         except Exception as e:
             print("❌ خطا در پردازش پیام:", e)
 
-    while True:
-        try:
-            print("Bot is running...")
-            client.run()
-        except KeyboardInterrupt:
-            print("Bot stopped by user.")
-            break
-        except Exception as e:
-            print(f"⚠️ ارتباط قطع شد ({e}) - تلاش مجدد تا ۵ ثانیه دیگر...")
-            time.sleep(5)
+    print("Bot is running...")
+    client.run()
