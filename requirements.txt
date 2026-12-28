@@ -1,8 +1,6 @@
 rubpy
 yt-dlp
-googlesearch-python
+bgutil-ytdlp-pot-provider
 requests
 aiohttp
-rubpy
-requests
 aiortc
