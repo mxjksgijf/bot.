@@ -31,80 +31,26 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
         "noplaylist": True,
         "noprogress": True,
     }
+    extractor_args = {}
     if player_clients:
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": player_clients
-            }
+        extractor_args["youtube"] = {
+            "player_client": player_clients
         }
+
+    pot_url = os.getenv("POT_SERVER_URL", "").strip()
+    if pot_url:
+        extractor_args["youtubepot-bgutilhttp"] = {
+            "base_url": [pot_url]
+        }
+
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
+
     if use_cookies:
         _ensure_cookies_file()
         if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
             opts["cookiefile"] = COOKIES_FILE
     return opts
-
-
-def _web_search_google(query, max_results=5):
-    """جست‌وجو در کل گوگل (و در صورت محدودیت گوگل روی IP سرور، DuckDuckGo)."""
-    results = []
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
-    }
-
-    # ۱) جست‌وجوی مستقیم در گوگل
-    try:
-        g_url = f"https://www.google.com/search?q={urllib.parse.quote(query)}&num={max_results}"
-        req = urllib.request.Request(g_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-
-        for m in re.finditer(r'href="/url\?q=(https?://[^"&]+)&amp;', html):
-            url = urllib.parse.unquote(m.group(1))
-            if any(skip in url for skip in ("google.com", "gstatic.com", "googleusercontent.com", "schema.org")):
-                continue
-            if not any(r["url"] == url for r in results):
-                results.append({"id": len(results) + 1, "title": query, "url": url, "duration": 0})
-            if len(results) >= max_results:
-                return results
-    except Exception as e:
-        print(f"Google Search Error: {e}", flush=True)
-
-    # ۲) Fallback جست‌وجوی وب با DuckDuckGo HTML
-    if not results:
-        try:
-            d_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
-            req = urllib.request.Request(d_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                html = resp.read().decode("utf-8", errors="ignore")
-
-            for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S):
-                raw_href = m.group(1)
-                raw_title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
-                if "uddg=" in raw_href:
-                    parsed = urllib.parse.parse_qs(urllib.parse.urlparse(raw_href).query)
-                    url = parsed.get("uddg", [raw_href])[0]
-                else:
-                    url = raw_href
-                if not url.startswith("http"):
-                    continue
-                if not any(r["url"] == url for r in results):
-                    results.append({
-                        "id": len(results) + 1,
-                        "title": raw_title or query,
-                        "url": url,
-                        "duration": 0,
-                    })
-                if len(results) >= max_results:
-                    return results
-        except Exception as e:
-            print(f"Fallback Web Search Error: {e}", flush=True)
-
-    return results
 
 
 def convert_video_to_mp3(video_path, mp3_path=None):
@@ -192,11 +138,52 @@ def search_itunes_music(query, max_results=5):
     return results
 
 
+
+def search_musicbrainz_music(query, max_results=5):
+    """جست‌وجوی آهنگ با MusicBrainz API (رایگان، متن‌باز و بدون نیاز به API Key)."""
+    results = []
+    try:
+        url = (
+            f"https://musicbrainz.org/ws/2/recording/?"
+            f"query={urllib.parse.quote(query)}&limit={max_results}&fmt=json"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "RubikaMusicBot/1.0 (https://github.com/example/musicbot)"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        items = data.get("recordings") or []
+        for item in items[:max_results]:
+            title = (item.get("title") or "").strip()
+            artist_credits = item.get("artist-credit") or []
+            artist = ""
+            if artist_credits and isinstance(artist_credits[0], dict):
+                artist = (artist_credits[0].get("name") or "").strip()
+            full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+            mbid = item.get("id") or ""
+            link = f"https://musicbrainz.org/recording/{mbid}" if mbid else ""
+            duration = int((item.get("length") or 0) / 1000)
+            if full_title:
+                results.append({
+                    "id": len(results) + 1,
+                    "title": full_title,
+                    "url": link,
+                    "duration": duration,
+                    "source": "MusicBrainz",
+                    "preview": "",
+                })
+    except Exception as e:
+        print(f"MusicBrainz Search Error: {e}", flush=True)
+    return results
+
+
 def google_search_music(query, max_results=5):
     """دستور سرچ:
     1) جست‌وجو با Deezer API (بدون نیاز به API Key و بدون محدودیت دیتاسنتر)
     2) Fallback به iTunes Search API
-    3) Fallback نهایی به گوگل / DuckDuckGo
+    3) Fallback به MusicBrainz API
     """
     results = search_deezer_music(query, max_results=max_results)
     if results:
@@ -208,8 +195,13 @@ def google_search_music(query, max_results=5):
         print(f"Search OK via iTunes: {len(results)} results", flush=True)
         return results
 
-    print("Deezer & iTunes empty; falling back to Google web search...", flush=True)
-    return _web_search_google(query, max_results=max_results)
+    results = search_musicbrainz_music(query, max_results=max_results)
+    if results:
+        print(f"Search OK via MusicBrainz: {len(results)} results", flush=True)
+        return results
+
+    print("Deezer, iTunes & MusicBrainz returned no results.", flush=True)
+    return []
 
 
 def download_audio(query_or_url, out_path=None):
