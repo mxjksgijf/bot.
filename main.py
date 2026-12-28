@@ -5,7 +5,7 @@ import re
 import logging
 from pathlib import Path
 from database import Database
-from audio_engine import google_search_music, download_audio
+from audio_engine import google_search_music, download_audio, apply_audio_effects
 
 logging.basicConfig(level=logging.INFO)
 
@@ -143,10 +143,184 @@ async def stop_playback(chat_guid):
                         await res
                 except Exception:
                     pass
+    radio_proc = state.get("radio_proc")
+    if radio_proc and getattr(radio_proc, "returncode", None) is None:
+        try:
+            radio_proc.terminate()
+        except Exception:
+            pass
+
     player.vc_conn = None
     player.current = None
     player.paused = False
     return True
+
+async def restart_with_effects(client, chat_guid, reply):
+    """اعمال واقعی ولوم، سرعت، بیس و تریبل روی آهنگ در حال پخش"""
+    if not player.current or not player.current.get("file"):
+        return False
+
+    orig_file = player.current["file"]
+    if not os.path.exists(orig_file) or not client or not chat_guid:
+        return False
+
+    state = ACTIVE_TASKS.get(chat_guid, {})
+    start_time = state.get("start_time")
+    base_pos = player.position or 0
+    elapsed = (time.time() - start_time) if start_time else 0
+    seek_sec = max(0, int(base_pos + elapsed))
+
+    fx_file = os.path.join("downloads", "fx_current.mp3")
+    await asyncio.to_thread(
+        apply_audio_effects,
+        orig_file,
+        fx_file,
+        volume=player.volume,
+        speed=player.speed,
+        bass=player.bass,
+        treble=player.treble,
+        seek_sec=seek_sec,
+    )
+
+    if not os.path.exists(fx_file):
+        await reply("❌ خطا در اعمال افکت روی فایل صوتی.")
+        return False
+
+    old_task = state.get("progress_task")
+    if old_task and not old_task.done():
+        old_task.cancel()
+        try:
+            await old_task
+        except asyncio.CancelledError:
+            pass
+
+    vc_conn = state.get("player") or getattr(player, "vc_conn", None)
+    if vc_conn:
+        for method_name in ("stop", "leave", "close", "disconnect"):
+            method = getattr(vc_conn, method_name, None)
+            if callable(method):
+                try:
+                    res = method()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+
+    player.position = seek_sec
+    player.vc_conn = await client.voice_chat_player(chat_guid, Path(fx_file))
+
+    title = player.current.get("title") or "نامشخص"
+    duration = player.current.get("duration") or 0
+    source = "YouTube" if "youtube" in (player.current.get("url") or "") else "SoundCloud"
+    msg_id = state.get("msg_id")
+
+    new_progress_task = None
+    if msg_id:
+        new_progress_task = asyncio.create_task(
+            live_progress_updater(client, chat_guid, msg_id, title, source, duration)
+        )
+
+    ACTIVE_TASKS[chat_guid] = {
+        "player": player.vc_conn,
+        "progress_task": new_progress_task,
+        "msg_id": msg_id,
+        "start_time": time.time(),
+    }
+    return True
+
+# لیست کامل ۱۴ ایستگاه رادیو (لینک‌های استریم زنده)
+RADIO_STATIONS = {
+    "رادیو ایران": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-iran/playlist.m3u8",
+    "رادیو پیام": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-payam/playlist.m3u8",
+    "رادیو فرهنگ": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-farhang/playlist.m3u8",
+    "رادیو آوا": "http://s2.cdn1.iranseda.ir:1935/liveedge/radio-avaa/chunklist_w903692364.m3u8",
+    "رادیو جوان": "https://radio.sr-api.ir/hls/stream.m3u8",
+    "رادیو ورزش": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-varzesh/playlist.m3u8",
+    "رادیو اقتصاد": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-eghtesad/playlist.m3u8",
+    "رادیو معارف": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-maaref/playlist.m3u8",
+    "رادیو قرآن": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-quran/playlist.m3u8",
+    "رادیو سلامت": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-salamat/playlist.m3u8",
+    "رادیو نمایش": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-namayesh/playlist.m3u8",
+    "رادیو تهران": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-tehran/playlist.m3u8",
+    "رادیو صبا": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-saba/playlist.m3u8",
+    "رادیو زیارت": "http://s1.cdn1.iranseda.ir:1935/liveedge/radio-ziarat/playlist.m3u8",
+}
+
+
+import json
+import urllib.request
+import urllib.parse
+
+def search_radio_browser(query, limit=5):
+    """جست‌وجوی رایگان و بدون کلید ایستگاه رادیویی در Radio Browser API"""
+    try:
+        params = urllib.parse.urlencode({
+            "name": query,
+            "limit": limit,
+            "order": "votes",
+            "reverse": "true",
+            "hidebroken": "true",
+        })
+        url = f"https://de1.api.radio-browser.info/json/stations/search?{params}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "RubikaMusicBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        results = []
+        for st in data:
+            stream_url = (st.get("url_resolved") or st.get("url") or "").strip()
+            name = (st.get("name") or query).strip()
+            country = (st.get("country") or "").strip()
+            if stream_url:
+                results.append({"name": name, "url": stream_url, "country": country})
+        return results
+    except Exception as e:
+        print("Radio Browser Search Error:", e, flush=True)
+        return []
+
+async def start_live_radio(client, chat_guid, reply, station_name, stream_url):
+    """پخش زنده رادیو در ویس‌چت از طریق لینک استریم یا بافر ffmpeg"""
+    await stop_playback(chat_guid)
+
+    vc_conn = None
+    radio_proc = None
+    try:
+        vc_conn = await client.voice_chat_player(chat_guid, stream_url)
+    except Exception:
+        radio_file = Path("downloads/live_radio.mp3")
+        radio_file.parent.mkdir(exist_ok=True)
+        radio_proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", stream_url,
+            "-vn", "-acodec", "libmp3lame", "-b:a", "128k",
+            str(radio_file),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.sleep(3)
+        if not radio_file.exists() or radio_file.stat().st_size == 0:
+            try:
+                radio_proc.terminate()
+            except Exception:
+                pass
+            await reply("❌ لینک استریم رادیو باز نشد یا نامعتبر است.")
+            return False
+        vc_conn = await client.voice_chat_player(chat_guid, radio_file)
+
+    player.vc_conn = vc_conn
+    player.current = {"title": station_name, "url": stream_url, "duration": 0, "file": None}
+    ACTIVE_TASKS[chat_guid] = {
+        "player": vc_conn,
+        "progress_task": None,
+        "msg_id": None,
+        "start_time": time.time(),
+        "radio_proc": radio_proc,
+    }
+    await reply(f"📻 در حال پخش زنده: {station_name}\nبرای قطع کردن، دستور «توقف» را بفرستید.")
+    return True
+
+
 
 
 HELP_TEXT = """🎵 پخش و جست‌وجو
@@ -157,6 +331,7 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊پخش + نام آهنگ
 ┊پخش (ریپلای روی فایل)
 ┊موزیک رندوم
+┊لیست رادیو | رادیو + نام یا لینک
 ┊دانلود آهنگ
 ┊ارسال شماره نتیجه
 
@@ -315,6 +490,56 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             player.queue.append(item)
             await reply(f"✅ به صف اضافه شد:\n{item['title']}")
 
+    elif t == "لیست رادیو":
+        if not RADIO_STATIONS:
+            await reply("هنوز ایستگاهی ثبت نشده. می‌توانید مستقیم بزنید:\nرادیو + لینک استریم")
+        else:
+            names = "\n".join([f"• {name}" for name in RADIO_STATIONS.keys()])
+            await reply(f"📻 لیست ایستگاه‌های رادیو:\n{names}\n\nمثال: رادیو پیام")
+
+    elif t.startswith("سرچ رادیو "):
+        q = t.replace("سرچ رادیو ", "", 1).strip()
+        await reply(f"🔎 در حال جست‌وجوی رادیو برای: {q} ...")
+        found = await asyncio.to_thread(search_radio_browser, q, 5)
+        if not found:
+            await reply("❌ ایستگاهی با این نام در Radio Browser پیدا نشد.")
+            return
+        lines = []
+        for i, st in enumerate(found, 1):
+            c = f" ({st['country']})" if st.get("country") else ""
+            lines.append(f"{i}. {st['name']}{c}\n{st['url']}")
+        await reply("📻 نتایج رادیو (برای پخش یکی از لینک‌ها را جلوی دستور «رادیو» بگذارید):\n\n" + "\n\n".join(lines))
+
+    elif t.startswith("رادیو "):
+        target = t.replace("رادیو ", "", 1).strip()
+        if target.startswith(("http://", "https://")):
+            station_name = "رادیو آنلاین"
+            stream_url = target
+        else:
+            matched = next(
+                ((k, v) for k, v in RADIO_STATIONS.items() if target in k),
+                None,
+            )
+            if matched:
+                station_name, stream_url = matched
+            else:
+                await reply(f"🔎 در حال جست‌وجوی ایستگاه «{target}» در سرورهای جهانی ...")
+                found = await asyncio.to_thread(search_radio_browser, target, 1)
+                if not found:
+                    await reply("❌ این ایستگاه پیدا نشد. می‌توانید نام انگلیسی (مثل pop یا persian) یا لینک مستقیم بفرستید:\nرادیو https://...")
+                    return
+                station_name = found[0]["name"]
+                stream_url = found[0]["url"]
+
+        if not client or not chat_guid:
+            await reply("❌ اتصال ویس‌چت در دسترس نیست.")
+            return
+        await reply(f"⏳ در حال اتصال به {station_name} ...")
+        try:
+            await start_live_radio(client, chat_guid, reply, station_name, stream_url)
+        except Exception as e:
+            await reply(f"❌ خطا در پخش رادیو: {e}")
+
     elif t == "فایل آهنگ خاموش":
         SEND_AUDIO_FILE[chat_guid] = False
         await reply("🔇 ارسال فایل آهنگ در این گروه خاموش شد.")
@@ -363,6 +588,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                     "player": player.vc_conn,
                     "progress_task": progress_task,
                     "msg_id": msg_id,
+                    "start_time": time.time(),
                 }
             else:
                 await reply(f"▶️ آماده پخش: {title}")
@@ -451,25 +677,45 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         nums = re.findall(r"\d+", t)
         if nums:
             player.volume = max(1, min(200, int(nums[0])))
-            await reply(f"🔊 ولوم روی {player.volume}% تنظیم شد.")
+            if player.current and chat_guid in ACTIVE_TASKS:
+                await reply(f"🔊 در حال تنظیم ولوم روی {player.volume}% ...")
+                await restart_with_effects(client, chat_guid, reply)
+            else:
+                await reply(f"🔊 ولوم روی {player.volume}% تنظیم شد.")
     elif t.startswith("سرعت "):
         nums = re.findall(r"\d+(?:\.\d+)?", t)
         if nums:
             player.speed = max(1.0, min(5.0, float(nums[0])))
-            await reply(f"⏩ سرعت پخش روی {player.speed}x تنظیم شد.")
+            if player.current and chat_guid in ACTIVE_TASKS:
+                await reply(f"⏩ در حال تنظیم سرعت روی {player.speed}x ...")
+                await restart_with_effects(client, chat_guid, reply)
+            else:
+                await reply(f"⏩ سرعت پخش روی {player.speed}x تنظیم شد.")
     elif t.startswith("بیس "):
         nums = re.findall(r"\d+", t)
         if nums:
             player.bass = max(0, min(100, int(nums[0])))
-            await reply(f"🎚 بیس روی {player.bass} تنظیم شد.")
+            if player.current and chat_guid in ACTIVE_TASKS:
+                await reply(f"🎚 در حال تنظیم بیس روی {player.bass} ...")
+                await restart_with_effects(client, chat_guid, reply)
+            else:
+                await reply(f"🎚 بیس روی {player.bass} تنظیم شد.")
     elif t.startswith("تریبل "):
         nums = re.findall(r"\d+", t)
         if nums:
             player.treble = max(0, min(100, int(nums[0])))
-            await reply(f"🎚 تریبل روی {player.treble} تنظیم شد.")
+            if player.current and chat_guid in ACTIVE_TASKS:
+                await reply(f"🎚 در حال تنظیم تریبل روی {player.treble} ...")
+                await restart_with_effects(client, chat_guid, reply)
+            else:
+                await reply(f"🎚 تریبل روی {player.treble} تنظیم شد.")
     elif t == "ریست صدا":
         player.volume, player.speed, player.bass, player.treble = 100, 1.0, 0, 0
-        await reply("♻️ تنظیمات صدا به حالت پیش‌فرض بازگشت.")
+        if player.current and chat_guid in ACTIVE_TASKS:
+            await reply("♻️ تنظیمات صدا به حالت پیش‌فرض بازگشت و اعمال شد.")
+            await restart_with_effects(client, chat_guid, reply)
+        else:
+            await reply("♻️ تنظیمات صدا به حالت پیش‌فرض بازگشت.")
 
     # ---------- لیست شخصی ----------
     elif t in ["لیست 1", "لیست 2", "لیست 3"] and replied_msg:
