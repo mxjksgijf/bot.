@@ -5,13 +5,39 @@ import yt_dlp
 os.makedirs("downloads", exist_ok=True)
 
 
+COOKIES_FILE = "cookies.txt"
+
+
+def _ensure_cookies_file():
+    """ساخت فایل cookies.txt از روی متغیر محیطی Railway (COOKIES_TXT)"""
+    env_cookies = (
+        os.getenv("COOKIES_TXT")
+        or os.getenv("YOUTUBE_COOKIES")
+        or os.getenv("COOKIES")
+        or ""
+    ).strip()
+    if env_cookies and not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
+        with open(COOKIES_FILE, "w", encoding="utf-8") as f:
+            f.write(env_cookies + "\n")
+
+
 def _base_ydl_opts():
-    return {
+    _ensure_cookies_file()
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "noprogress": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web", "tv"]
+            }
+        },
     }
+    cookies_file = "cookies.txt"
+    if os.path.exists(cookies_file) and os.path.getsize(cookies_file) > 0:
+        opts["cookiefile"] = cookies_file
+    return opts
 
 
 def convert_video_to_mp3(video_path, mp3_path=None):
@@ -145,3 +171,4 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
     cmd += ["-i", input_file, "-af", af, output_file]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
+    
