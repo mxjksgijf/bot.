@@ -42,6 +42,113 @@ class PlayerState:
 
 player = PlayerState()
 
+import asyncio
+
+# ذخیره وضعیت ارسال فایل آهنگ برای هر گروه (پیش‌فرض: روشن)
+SEND_AUDIO_FILE = {}  # {chat_guid: True/False}
+# ذخیره تسک‌های فعال برای هر گروه (پلیر + نوار پیشرفت آنلاین)
+ACTIVE_TASKS = {}  # {chat_guid: {"player": ..., "progress_task": ..., "msg_id": ...}}
+
+def format_time(seconds):
+    seconds = max(0, int(seconds or 0))
+    m, s = divmod(seconds, 60)
+    return f"{m:02d}:{s:02d}"
+
+def build_progress_text(title, source, elapsed, duration, status="در حال پخش ▶️"):
+    if duration and duration > 0:
+        pct = min(100, int((elapsed / duration) * 100))
+        filled = min(12, int((elapsed / duration) * 12))
+    else:
+        pct = 0
+        filled = 0
+    bar = "▓" * filled + "░" * (12 - filled)
+    return (
+        f"{status}\n"
+        f"[{bar}] {pct}%\n"
+        f"⏱ {format_time(elapsed)} / {format_time(duration)}\n"
+        f"🎵 {title}\n"
+        f"🎤 منبع: {source}"
+    )
+
+async def live_progress_updater(client, chat_guid, message_id, title, source, duration):
+    start_time = time.time()
+    try:
+        while True:
+            elapsed = time.time() - start_time
+            if duration and elapsed >= duration:
+                final_text = build_progress_text(
+                    title, source, duration, duration, status="پایان پخش ✅"
+                )
+                try:
+                    await client.edit_message(chat_guid, message_id, final_text)
+                except Exception:
+                    pass
+                break
+
+            text = build_progress_text(
+                title, source, elapsed, duration, status="در حال پخش ▶️"
+            )
+            try:
+                await client.edit_message(chat_guid, message_id, text)
+            except Exception:
+                pass
+            await asyncio.sleep(5)
+    except asyncio.CancelledError:
+        elapsed = time.time() - start_time
+        stopped_text = build_progress_text(
+            title, source, elapsed, duration, status="متوقف شد ⏹"
+        )
+        try:
+            await client.edit_message(chat_guid, message_id, stopped_text)
+        except Exception:
+            pass
+        raise
+
+async def stop_playback(chat_guid):
+    state = ACTIVE_TASKS.pop(chat_guid, None)
+    if not state:
+        # حتی اگر تسک فعال نبود، اتصال قدیمی vc_conn روی player بسته شود
+        vc_conn = getattr(player, "vc_conn", None)
+        if vc_conn:
+            for method_name in ("close", "disconnect", "leave", "stop"):
+                method = getattr(vc_conn, method_name, None)
+                if callable(method):
+                    try:
+                        res = method()
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
+            player.vc_conn = None
+        player.current = None
+        player.paused = False
+        return False
+
+    progress_task = state.get("progress_task")
+    if progress_task and not progress_task.done():
+        progress_task.cancel()
+        try:
+            await progress_task
+        except asyncio.CancelledError:
+            pass
+
+    vc_conn = state.get("player") or getattr(player, "vc_conn", None)
+    if vc_conn:
+        for method_name in ("stop", "leave", "close", "disconnect"):
+            method = getattr(vc_conn, method_name, None)
+            if callable(method):
+                try:
+                    res = method()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+    player.vc_conn = None
+    player.current = None
+    player.paused = False
+    return True
+
+
 HELP_TEXT = """🎵 پخش و جست‌وجو
 ━━━━━━━━
 ┊سرچ + نام آهنگ
@@ -208,22 +315,57 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             player.queue.append(item)
             await reply(f"✅ به صف اضافه شد:\n{item['title']}")
 
+    elif t == "فایل آهنگ خاموش":
+        SEND_AUDIO_FILE[chat_guid] = False
+        await reply("🔇 ارسال فایل آهنگ در این گروه خاموش شد.")
+
+    elif t == "فایل آهنگ روشن":
+        SEND_AUDIO_FILE[chat_guid] = True
+        await reply("🔊 ارسال فایل آهنگ در این گروه روشن شد.")
+
     elif t.startswith("پخش "):
         query = t.replace("پخش ", "", 1).strip()
         await reply(f"⏳ در حال جست‌وجو و دانلود: {query}")
         try:
+            await stop_playback(chat_guid)
             track = download_audio(query)
             player.queue.append(track)
             player.current = player.queue.pop(0)
             file_path = track.get("file")
+            title = player.current.get("title") or query
+            duration = player.current.get("duration") or 0
+            source = "YouTube" if "youtube" in (player.current.get("url") or "") else "SoundCloud"
+
             if client and file_path and os.path.exists(file_path):
                 try:
                     player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
-                    await reply(f"▶️ در حال پخش در ویس‌چت: {player.current['title']}")
                 except Exception as vc_err:
                     await reply(f"دانلود شد ولی خطا در پخش ویس‌چت: {vc_err}")
+
+                # ارسال پیام نوار پیشرفت آنلاین
+                initial_text = build_progress_text(title, source, 0, duration, status="در حال پخش ▶️")
+                sent_msg = await reply(initial_text)
+                msg_id = sent_msg.get("message_id") if isinstance(sent_msg, dict) else getattr(sent_msg, "message_id", None)
+
+                # ارسال فایل آهنگ اگر گزینه روشن باشد (پیش‌فرض: روشن)
+                if SEND_AUDIO_FILE.get(chat_guid, True):
+                    try:
+                        await client.send_music(chat_guid, Path(file_path), caption=f"🎵 {title}")
+                    except Exception as send_err:
+                        print("Send Music Error:", send_err, flush=True)
+
+                progress_task = None
+                if msg_id:
+                    progress_task = asyncio.create_task(
+                        live_progress_updater(client, chat_guid, msg_id, title, source, duration)
+                    )
+                ACTIVE_TASKS[chat_guid] = {
+                    "player": player.vc_conn,
+                    "progress_task": progress_task,
+                    "msg_id": msg_id,
+                }
             else:
-                await reply(f"▶️ آماده پخش: {player.current['title']}")
+                await reply(f"▶️ آماده پخش: {title}")
         except Exception as e:
             await reply(f"❌ خطا در دانلود: {e}")
 
@@ -239,10 +381,10 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     elif t == "ادامه":
         player.paused = False
         await reply("▶️ پخش ادامه یافت.")
-    elif t in ["توقف", "اتمام"]:
-        player.current = None
-        player.paused = False
-        await reply("⏹ پخش متوقف شد.")
+    elif t in ["توقف", "اتمام", "استپ", "قطع", "/stop"]:
+        stopped = await stop_playback(chat_guid)
+        if not stopped:
+            await reply("الان آهنگی در حال پخش نیست.")
     elif t == "بعدی":
         if player.queue:
             if player.current:
