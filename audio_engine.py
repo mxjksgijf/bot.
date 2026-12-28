@@ -30,7 +30,7 @@ def _base_ydl_opts():
         "noprogress": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web", "tv"]
+                "player_client": ["tv", "web", "android"]
             }
         },
     }
@@ -103,7 +103,7 @@ def download_audio(query_or_url, out_path=None):
 
     ydl_opts = _base_ydl_opts()
     ydl_opts.update({
-        "format": "best[ext=mp4]/best/bestaudio",
+        "format": "best[ext=mp4]/bestaudio/best",
         "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
     })
 
@@ -171,4 +171,3 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
     cmd += ["-i", input_file, "-af", af, output_file]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
-    
