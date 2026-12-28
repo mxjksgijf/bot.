@@ -5,39 +5,13 @@ import yt_dlp
 os.makedirs("downloads", exist_ok=True)
 
 
-COOKIES_FILE = "cookies.txt"
-
-
-def _ensure_cookies_file():
-    """ساخت فایل cookies.txt از روی متغیر محیطی Railway (COOKIES_TXT)"""
-    env_cookies = (
-        os.getenv("COOKIES_TXT")
-        or os.getenv("YOUTUBE_COOKIES")
-        or os.getenv("COOKIES")
-        or ""
-    ).strip()
-    if env_cookies and not (os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0):
-        with open(COOKIES_FILE, "w", encoding="utf-8") as f:
-            f.write(env_cookies + "\n")
-
-
 def _base_ydl_opts():
-    _ensure_cookies_file()
-    opts = {
+    return {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "noprogress": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv", "web", "android"]
-            }
-        },
     }
-    cookies_file = "cookies.txt"
-    if os.path.exists(cookies_file) and os.path.getsize(cookies_file) > 0:
-        opts["cookiefile"] = cookies_file
-    return opts
 
 
 def convert_video_to_mp3(video_path, mp3_path=None):
@@ -103,7 +77,7 @@ def download_audio(query_or_url, out_path=None):
 
     ydl_opts = _base_ydl_opts()
     ydl_opts.update({
-        "format": "best[ext=mp4]/bestaudio/best",
+        "format": "best[ext=mp4]/best/bestaudio",
         "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
     })
 
