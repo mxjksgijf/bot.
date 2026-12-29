@@ -19,17 +19,26 @@ from audio_engine import (
 logging.basicConfig(level=logging.INFO)
 
 db = Database()
-BOT_OWNER_GUID = os.getenv("CREATOR_GUID", os.getenv("OWNER_GUID", "U0HZiTa0fea1fad0451d56141e797be9")).strip() or "U0HZiTa0fea1fad0451d56141e797be9"
+def is_creator(user_guid):
+    try:
+        return db.is_creator(user_guid)
+    except Exception:
+        return False
 
 def is_owner(user_guid):
-    if not user_guid:
-        return False
-    if BOT_OWNER_GUID and user_guid == BOT_OWNER_GUID:
-        return True
     try:
         return db.is_owner(user_guid)
     except Exception:
         return False
+
+async def get_replied_user_guid(client, chat_guid, replied_msg):
+    """استخراج GUID کاربر پیام ریپلای‌شده"""
+    if not replied_msg:
+        return None
+    rmsg = await fetch_replied_message(client, chat_guid, replied_msg)
+    if not rmsg:
+        return None
+    return rmsg.get("author_object_guid") or rmsg.get("author_guid")
 
 class PlayerState:
     def __init__(self):
@@ -559,7 +568,8 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         )
     elif t == "مقام من":
         role = (
-            "مالک 👑" if is_owner(user_guid)
+            "سازنده 🛠" if is_creator(user_guid)
+            else "مالک 👑" if is_owner(user_guid)
             else "ادمین 🛡" if db.is_admin(user_guid)
             else "ویژه ⭐" if db.is_vip(user_guid)
             else "کاربر عادی"
@@ -1008,13 +1018,21 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در جوین کال: {e}")
 
-    elif t == "خروج":
+    elif t in ["خروج", "خروج از کال", "لفت کال"]:
         try:
-            if player.voice_chat_id:
-                await client.leave_group_voice_chat(chat_guid, player.voice_chat_id)
+            await stop_playback(chat_guid)
+
+            vc_id = player.voice_chat_id
+            if not vc_id:
+                info = await client.get_group_info(chat_guid)
+                vc_id = extract_voice_chat_id(info, is_group_info=True)
+
+            if vc_id:
+                await client.leave_group_voice_chat(chat_guid, vc_id)
+                player.voice_chat_id = None
                 await reply("👋 از ویس‌چت خارج شدم.")
             else:
-                await reply("در حال حاضر در ویس‌چت نیستم.")
+                await reply("⏹ پخش قطع شد و ویس‌چت فعالی برای خروج پیدا نشد.")
         except Exception as e:
             await reply(f"❌ خطا در خروج از کال: {e}")
 
@@ -1032,11 +1050,11 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     elif t in ["میوت همه", "آنمیوت همه"]:
         await reply(f"🎤 دستور «{t}» دریافت شد.")
 
-    # ---------- دستورات مالک و ادمین ----------
-    elif t == "تغییر وضعیت" and is_owner(user_guid):
+    # ---------- دستورات مالک، سازنده و ادمین (با ریپلای) ----------
+    elif t == "تغییر وضعیت" and db.is_admin(user_guid):
         db.data["active"] = not db.data["active"]
         db.save()
-        await reply(f"وضعیت ربات تغییر کرد: {'فعال' if db.data['active'] else 'غیرفعال'}")
+        await reply(f"وضعیت ربات تغییر کرد: {'فعال ✅' if db.data['active'] else 'غیرفعال ❌'}")
     elif t in ["فعال", "روشن"] and is_owner(user_guid):
         db.data["active"] = True
         db.save()
@@ -1051,10 +1069,65 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         await reply("🎯 این گروه به عنوان تارگت تنظیم شد.")
     elif t == "تارگت من" and is_owner(user_guid):
         await reply(f"تارگت فعلی: {db.data['target_group']}")
+    elif t == "ادمین" and is_owner(user_guid):
+        target_guid = await get_replied_user_guid(client, chat_guid, replied_msg)
+        if not target_guid:
+            return await reply("❌ روی پیام کاربر ریپلای کنید و بنویسید: ادمین")
+        if any(str(a).lower() == str(target_guid).lower() for a in db.data["admins"]):
+            return await reply("ℹ️ این کاربر از قبل ادمین است.")
+        db.data["admins"].append(target_guid)
+        db.save()
+        await reply(f"🛡 کاربر به لیست ادمین‌ها اضافه شد:\n{target_guid}")
+    elif t == "لغو ادمین" and is_owner(user_guid):
+        target_guid = await get_replied_user_guid(client, chat_guid, replied_msg)
+        if not target_guid:
+            return await reply("❌ روی پیام کاربر ریپلای کنید و بنویسید: لغو ادمین")
+        before = len(db.data["admins"])
+        db.data["admins"] = [a for a in db.data["admins"] if str(a).lower() != str(target_guid).lower()]
+        db.save()
+        if len(db.data["admins"]) < before:
+            await reply(f"✅ ادمین بودن کاربر لغو شد:\n{target_guid}")
+        else:
+            await reply("ℹ️ این کاربر در لیست ادمین‌ها نبود.")
     elif t == "لیست ادمین" and db.is_admin(user_guid):
         await reply("🛡 ادمین‌ها:\n" + ("\n".join(db.data["admins"]) or "خالی"))
+    elif t == "ویژه" and is_owner(user_guid):
+        target_guid = await get_replied_user_guid(client, chat_guid, replied_msg)
+        if not target_guid:
+            return await reply("❌ روی پیام کاربر ریپلای کنید و بنویسید: ویژه")
+        if any(str(v).lower() == str(target_guid).lower() for v in db.data["vips"]):
+            return await reply("ℹ️ این کاربر از قبل ویژه است.")
+        db.data["vips"].append(target_guid)
+        db.save()
+        await reply(f"⭐ کاربر به لیست ویژه اضافه شد:\n{target_guid}")
+    elif t == "حذف ویژه" and is_owner(user_guid):
+        target_guid = await get_replied_user_guid(client, chat_guid, replied_msg)
+        if not target_guid:
+            return await reply("❌ روی پیام کاربر ریپلای کنید و بنویسید: حذف ویژه")
+        before = len(db.data["vips"])
+        db.data["vips"] = [v for v in db.data["vips"] if str(v).lower() != str(target_guid).lower()]
+        db.save()
+        if len(db.data["vips"]) < before:
+            await reply(f"✅ کاربر از لیست ویژه حذف شد:\n{target_guid}")
+        else:
+            await reply("ℹ️ این کاربر در لیست ویژه نبود.")
     elif t == "لیست ویژه" and is_owner(user_guid):
         await reply("⭐ ویژه:\n" + ("\n".join(db.data["vips"]) or "خالی"))
+    elif t == "انتقال مالکیت" and is_owner(user_guid):
+        target_guid = await get_replied_user_guid(client, chat_guid, replied_msg)
+        if not target_guid:
+            return await reply("❌ روی پیام کاربر ریپلای کنید و بنویسید: انتقال مالکیت")
+        db.data["pending_owner"] = target_guid
+        db.save()
+        await reply(f"👑 درخواست انتقال مالکیت ثبت شد برای:\n{target_guid}\nبرای نهایی شدن بنویسید: تایید انتقال")
+    elif t == "تایید انتقال" and is_owner(user_guid):
+        pending = db.data.get("pending_owner")
+        if not pending:
+            return await reply("ℹ️ درخواست انتقال مالکیتی ثبت نشده است.")
+        db.data["owner_guid"] = pending
+        db.data["pending_owner"] = None
+        db.save()
+        await reply(f"👑 مالکیت با موفقیت منتقل شد به:\n{pending}")
     elif t == "ویس روشن" and is_owner(user_guid):
         db.data["owner_voice"]["enabled"] = True
         db.save()
