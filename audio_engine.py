@@ -663,8 +663,64 @@ def download_via_cobalt(youtube_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
 
 
+def download_via_pytubefix(query_or_url, out_path=None):
+    """دانلود صوتی از یوتیوب با کتابخانه pytubefix (جایگزین yt-dlp)."""
+    from pytubefix import YouTube, Search
+
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک یوتیوب خالی است.")
+
+    if target.startswith(("http://", "https://")):
+        watch_url = target
+    else:
+        s = Search(target)
+        if not s.results:
+            raise RuntimeError(f"نتیجه‌ای در pytubefix برای «{target}» پیدا نشد.")
+        watch_url = s.results[0].watch_url
+
+    last_err = None
+    for client_name in ("WEB", "ANDROID", "IOS"):
+        try:
+            yt = YouTube(watch_url, client=client_name)
+            stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+            if not stream:
+                last_err = RuntimeError(f"استریم صوتی در pytubefix ({client_name}) پیدا نشد.")
+                continue
+
+            os.makedirs("downloads", exist_ok=True)
+            raw_file = stream.download(output_path="downloads", filename_prefix="ptf_")
+            dest_mp3 = out_path or os.path.join("downloads", f"{yt.video_id}.mp3")
+            mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+
+            if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
+                try:
+                    os.remove(raw_file)
+                except OSError:
+                    pass
+
+            print(f"[pytubefix OK] ({client_name}) {yt.title} -> {mp3_path}", flush=True)
+            return {
+                "title": yt.title or target,
+                "file": mp3_path,
+                "url": yt.watch_url,
+                "duration": int(yt.length or 0),
+            }
+        except Exception as e:
+            last_err = e
+            print(f"[pytubefix] ({client_name}) failed: {e}", flush=True)
+
+    raise last_err or RuntimeError("دانلود از طریق pytubefix ناموفق بود.")
+
+
 def download_audio(query_or_url, out_path=None):
-    """دانلود سریع از یوتیوب با yt-dlp و فرمت آزاد (همراه با fallback به GFw YouTube و Cobalt)."""
+    """دانلود سریع از یوتیوب: اول pytubefix، سپس yt-dlp با فرمت آزاد (و fallback به GFw YouTube و Cobalt)."""
+    try:
+        print(f"[pytubefix] Trying: {query_or_url}", flush=True)
+        return download_via_pytubefix(query_or_url, out_path=out_path)
+    except Exception as ptf_err:
+        print(f"[pytubefix] Failed: {ptf_err}", flush=True)
+
     is_url = query_or_url.startswith(("http://", "https://"))
     search_target = query_or_url if is_url else f"ytsearch3:{query_or_url}"
 
