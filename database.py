@@ -18,7 +18,8 @@ DEFAULT_DATA = {
     "owner_voice": {"file_id": None, "enabled": False},
     "playlists": {},
     "game_scores": {},
-    "group_charges": {}
+    "group_charges": {},
+    "group_meta": {}
 }
 
 
@@ -75,13 +76,33 @@ class Database:
         if not g:
             return None
         charges = self.data.setdefault("group_charges", {})
+        meta = self.data.setdefault("group_meta", {})
         now = time.time()
         current_exp = float(charges.get(g, 0) or 0)
         base_time = current_exp if current_exp > now else now
         new_exp = base_time + (int(days) * 86400)
         charges[g] = new_exp
+
+        g_meta = meta.setdefault(g, {})
+        if not g_meta.get("installed_at"):
+            g_meta["installed_at"] = now
+        g_meta["last_charge_at"] = now
         self.save()
         return new_exp
+
+    def get_group_charge_info(self, group_guid):
+        """برگرداندن اطلاعات کامل اشتراک گروه (انقضا، تاریخ نصب، آخرین شارژ)"""
+        g = _norm(group_guid)
+        charges = self.data.get("group_charges", {})
+        meta = self.data.get("group_meta", {}).get(g, {})
+        exp = float(charges.get(g, 0) or 0)
+        rem = max(0, exp - time.time())
+        return {
+            "exp": exp,
+            "remaining_sec": rem,
+            "installed_at": meta.get("installed_at") or None,
+            "last_charge_at": meta.get("last_charge_at") or None,
+        }
 
     def remove_group_charge(self, group_guid):
         """حذف شارژ گروه"""
