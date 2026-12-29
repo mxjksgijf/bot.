@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 DB_FILE = "bot_data.json"
 
@@ -16,7 +17,8 @@ DEFAULT_DATA = {
     "owner_gif": {"file_id": None, "caption": ""},
     "owner_voice": {"file_id": None, "enabled": False},
     "playlists": {},
-    "game_scores": {}
+    "game_scores": {},
+    "group_charges": {}
 }
 
 
@@ -65,3 +67,40 @@ class Database:
             return False
         g = _norm(guid)
         return self.is_admin(guid) or any(_norm(v) == g for v in self.data.get("vips", []))
+
+    # --- شارژ / اعتبار گروه ---
+    def charge_group(self, group_guid, days):
+        """شارژ یا تمدید گروه به تعداد روز مشخص"""
+        g = _norm(group_guid)
+        if not g:
+            return None
+        charges = self.data.setdefault("group_charges", {})
+        now = time.time()
+        current_exp = float(charges.get(g, 0) or 0)
+        base_time = current_exp if current_exp > now else now
+        new_exp = base_time + (int(days) * 86400)
+        charges[g] = new_exp
+        self.save()
+        return new_exp
+
+    def remove_group_charge(self, group_guid):
+        """حذف شارژ گروه"""
+        g = _norm(group_guid)
+        charges = self.data.setdefault("group_charges", {})
+        if g in charges:
+            del charges[g]
+            self.save()
+            return True
+        return False
+
+    def get_group_charge_remaining(self, group_guid):
+        """برگرداندن زمان باقی‌مانده شارژ گروه بر حسب ثانیه (۰ اگر منقضی یا شارژ نشده)"""
+        g = _norm(group_guid)
+        charges = self.data.get("group_charges", {})
+        exp = float(charges.get(g, 0) or 0)
+        rem = exp - time.time()
+        return max(0, rem)
+
+    def is_group_charged(self, group_guid):
+        """بررسی فعال بودن شارژ گروه"""
+        return self.get_group_charge_remaining(group_guid) > 0
