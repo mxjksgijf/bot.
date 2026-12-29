@@ -30,6 +30,19 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
         "no_warnings": True,
         "noplaylist": True,
         "noprogress": True,
+        "source_address": "0.0.0.0",
+        "geo_bypass": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "file_access_retries": 3,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
     }
     extractor_args = {}
     if player_clients:
@@ -288,11 +301,13 @@ def download_audio(query_or_url, out_path=None):
     fmt_audio = "bestaudio/best/best*"
     fmt_any = "bestaudio/best/bv*+ba/b/best*/worst"
     attempts = [
+        (True, ["tv"], fmt_any),
+        (True, ["ios", "android"], fmt_any),
         (True, ["android", "tv"], fmt_any),
-        (True, ["android", "tv", "mweb"], fmt_any),
-        (False, ["android", "tv", "mweb"], fmt_any),
+        (True, ["mweb", "tv"], fmt_any),
         (True, ["tv", "web_safari", "web", "mweb", "android"], fmt_any),
         (True, ["web", "web_safari"], fmt_audio),
+        (False, ["ios", "android", "tv"], fmt_any),
         (True, None, fmt_any),
         (False, None, fmt_any),
     ]
