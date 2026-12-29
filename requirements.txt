@@ -4,3 +4,4 @@ bgutil-ytdlp-pot-provider
 requests
 aiohttp
 aiortc
+pytubefix
