@@ -209,11 +209,11 @@ def google_search_music(query, max_results=5):
 
 
 def download_audio(query_or_url, out_path=None):
-    """دستور پخش: جست‌وجو و دانلود فقط از یوتیوب (با کوکی و کلاینت‌های متنوع، سپس بدون کوکی)
-    و تبدیل به MP3.
+    """دستور پخش: جست‌وجو و دانلود فقط از یوتیوب (تا ۵ نتیجه اول).
+    اگر یک نتیجه DRM داشته باشد یا خطا بدهد، خودکار سراغ نتیجه بعدی می‌رود.
     """
     is_url = query_or_url.startswith(("http://", "https://"))
-    target = query_or_url if is_url else f"ytsearch1:{query_or_url}"
+    search_target = query_or_url if is_url else f"ytsearch5:{query_or_url}"
 
     fmt = "bestaudio/best/best*"
     attempts = [
@@ -229,29 +229,72 @@ def download_audio(query_or_url, out_path=None):
     video_path = None
     last_error = None
 
-    for use_cookies, clients, attempt_fmt in attempts:
-        ydl_opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients)
-        ydl_opts.update({
-            "format": attempt_fmt,
-            "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
-        })
-        label = f"cookies={use_cookies}, clients={clients or 'default'}"
-        try:
-            print(f"Trying YouTube yt-dlp ({label}) on {target}...", flush=True)
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                extracted = ydl.extract_info(target, download=True)
-                if isinstance(extracted, dict) and "entries" in extracted:
-                    entries = [e for e in (extracted.get("entries") or []) if e]
-                    if not entries:
-                        raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
-                    extracted = entries[0]
-                video_path = ydl.prepare_filename(extracted)
-                info = extracted
-            print(f"YouTube yt-dlp OK ({label})", flush=True)
+    # ابتدا لیست لینک‌های نتایج (حداکثر ۵ مورد) را می‌گیریم
+    candidate_urls = []
+    if is_url:
+        candidate_urls = [query_or_url]
+    else:
+        for use_cookies in (True, False):
+            search_opts = _base_ydl_opts(use_cookies=use_cookies)
+            search_opts.update({"extract_flat": "in_playlist"})
+            try:
+                print(f"Searching YouTube (ytsearch5, cookies={use_cookies}) for: {query_or_url}", flush=True)
+                with yt_dlp.YoutubeDL(search_opts) as ydl:
+                    res = ydl.extract_info(search_target, download=False)
+                    entries = [e for e in (res.get("entries") or []) if e]
+                    for e in entries:
+                        vid_url = e.get("url") or e.get("webpage_url")
+                        if vid_url:
+                            if not vid_url.startswith("http"):
+                                vid_url = f"https://www.youtube.com/watch?v={vid_url}"
+                            candidate_urls.append(vid_url)
+                if candidate_urls:
+                    print(f"Found {len(candidate_urls)} YouTube candidates.", flush=True)
+                    break
+            except Exception as e:
+                last_error = e
+                print(f"YouTube search failed (cookies={use_cookies}): {e}", flush=True)
+
+        if not candidate_urls:
+            candidate_urls = [search_target]
+
+    # روی هر نتیجه به ترتیب تلاش می‌کنیم؛ در صورت DRM یا خطا، سراغ بعدی می‌رویم
+    for idx, target in enumerate(candidate_urls, start=1):
+        print(f"--- Candidate {idx}/{len(candidate_urls)}: {target} ---", flush=True)
+        drm_blocked = False
+        for use_cookies, clients, attempt_fmt in attempts:
+            ydl_opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients)
+            ydl_opts.update({
+                "format": attempt_fmt,
+                "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
+            })
+            label = f"cookies={use_cookies}, clients={clients or 'default'}"
+            try:
+                print(f"Trying YouTube yt-dlp ({label}) on {target}...", flush=True)
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    extracted = ydl.extract_info(target, download=True)
+                    if isinstance(extracted, dict) and "entries" in extracted:
+                        entries = [e for e in (extracted.get("entries") or []) if e]
+                        if not entries:
+                            raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
+                        extracted = entries[0]
+                    video_path = ydl.prepare_filename(extracted)
+                    info = extracted
+                print(f"YouTube yt-dlp OK ({label}) [candidate {idx}]", flush=True)
+                break
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                print(f"YouTube yt-dlp failed ({label}): {err_str}", flush=True)
+                if "DRM protected" in err_str:
+                    print(f"Skipping candidate {idx} due to DRM protection; moving to next result...", flush=True)
+                    drm_blocked = True
+                    break
+
+        if info is not None and video_path:
             break
-        except Exception as e:
-            last_error = e
-            print(f"YouTube yt-dlp failed ({label}): {e}", flush=True)
+        if not drm_blocked and idx < len(candidate_urls):
+            print(f"Candidate {idx} failed on all attempts; trying next candidate...", flush=True)
 
     if info is None or not video_path:
         raise last_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
