@@ -539,64 +539,84 @@ def download_via_gfw_spotify(query_or_url, out_path=None):
     raise RuntimeError("دانلود فایل MP3 از لینک دریافتی GFw Spotify ناموفق بود.")
 
 
+def _extract_gfw_yt_audio(data):
+    """استخراج بهترین لینک صوتی از ساختار واقعی GFw YouTube API (data -> downloads -> audio)."""
+    if not isinstance(data, dict):
+        return None, None, 0
+
+    d_obj = data.get("data") if isinstance(data.get("data"), dict) else data
+    downloads = d_obj.get("downloads") or {}
+    audio_list = downloads.get("audio") or []
+
+    if not audio_list:
+        return _extract_media_url(data), d_obj.get("title"), int(d_obj.get("duration") or 0)
+
+    def _bitrate_num(item):
+        q = str(item.get("quality") or "")
+        m = re.search(r"(\d+)", q)
+        return int(m.group(1)) if m else 0
+
+    # اولویت ۱: m4a با بالاترین کیفیت (مثل 129kbps)
+    m4a_items = [x for x in audio_list if isinstance(x, dict) and x.get("format") == "m4a" and x.get("url")]
+    if m4a_items:
+        best = max(m4a_items, key=_bitrate_num)
+        return best["url"], d_obj.get("title"), int(d_obj.get("duration") or 0)
+
+    # اولویت ۲: هر فرمت صوتی دیگری با بالاترین کیفیت
+    valid_items = [x for x in audio_list if isinstance(x, dict) and x.get("url")]
+    if valid_items:
+        best = max(valid_items, key=_bitrate_num)
+        return best["url"], d_obj.get("title"), int(d_obj.get("duration") or 0)
+
+    return None, d_obj.get("title"), int(d_obj.get("duration") or 0)
+
+
 def download_via_gfw_youtube(youtube_url, out_path=None):
-    """دانلود صوتی از یوتیوب با وب‌سرویس GFw YouTube API (همراه با تست https و api_key و چاپ پاسخ خام)."""
+    """دانلود صوتی از یوتیوب با آدرس رسمی GFw YouTube API: GET /youtube?url={YT_URL}&api_key={KEY}"""
     api_key = _get_gfw_yt_key()
     if not api_key:
         raise RuntimeError("متغیر محیطی GFW_YT_API_KEY در Railway تنظیم نشده است.")
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "X-API-Key": api_key,
-    }
     u_enc = urllib.parse.quote(youtube_url, safe="")
     k_enc = urllib.parse.quote(api_key, safe="")
-
     base_https = GFW_YT_BASE.replace("http://", "https://", 1) if GFW_YT_BASE.startswith("http://") else GFW_YT_BASE
-    endpoints = [
-        f"{base_https}/v1/youtube/download?url={u_enc}&api_key={k_enc}",
-        f"{base_https}/v1/youtube/download?url={u_enc}&type=audio&api_key={k_enc}",
-        f"{base_https}/v1/youtube/download?url={u_enc}&type=audio&key={k_enc}",
-        f"{base_https}/v1/youtube?url={u_enc}&type=audio&api_key={k_enc}",
-        f"{base_https}/v1/youtube?url={u_enc}&type=audio&key={k_enc}",
-        f"{base_https}/youtube?url={u_enc}&format=mp3&api_key={k_enc}",
-        f"{base_https}/youtube?url={u_enc}&format=mp3&key={k_enc}",
-        f"{base_https}/download?url={u_enc}&format=mp3&api_key={k_enc}",
-    ]
+    ep = f"{base_https}/youtube?url={u_enc}&api_key={k_enc}"
 
-    last_err = None
-    for ep in endpoints:
-        try:
-            print(f"[GFw YouTube] Trying {ep}...", flush=True)
-            data = _http_get_json(ep, headers=headers, timeout=30)
-            dl_url = _extract_media_url(data)
-            if not dl_url:
-                last_err = RuntimeError(f"GFw YouTube no media URL: {str(data)[:200]}")
-                continue
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+    }
 
-            vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
-            vid_id = vid_id_match.group(1) if vid_id_match else f"gfw_yt_{abs(hash(youtube_url)) % 1000000}"
-            title = vid_id
-            duration = 0
-            if isinstance(data, dict):
-                d_obj = data.get("data") if isinstance(data.get("data"), dict) else data
-                title = (d_obj.get("title") or title)
-                duration = int(d_obj.get("duration") or 0)
+    print(f"[GFw YouTube] Calling {base_https}/youtube?url={youtube_url}&api_key=***", flush=True)
+    data = _http_get_json(ep, headers=headers, timeout=35)
+    dl_url, api_title, api_dur = _extract_gfw_yt_audio(data)
+    if not dl_url:
+        raise RuntimeError(f"GFw YouTube پاسخ بدون لینک صوتی داد: {str(data)[:220]}")
 
-            dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
-            if _download_binary(dl_url, dest_mp3, headers=headers):
-                print(f"[GFw YouTube] Download OK: {dest_mp3}", flush=True)
-                return {
-                    "title": str(title),
-                    "file": dest_mp3,
-                    "url": youtube_url,
-                    "duration": duration,
-                }
-        except Exception as e:
-            last_err = e
-            print(f"[GFw YouTube] Failed on {ep}: {e}", flush=True)
+    vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
+    vid_id = vid_id_match.group(1) if vid_id_match else f"gfw_yt_{abs(hash(youtube_url)) % 1000000}"
+    title = api_title or vid_id
+    duration = api_dur or 0
 
-    raise last_err or RuntimeError("دانلود از وب‌سرویس GFw YouTube ناموفق بود.")
+    raw_audio = os.path.join("downloads", f"{vid_id}_gfw.m4a")
+    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+
+    if _download_binary(dl_url, raw_audio, headers={"User-Agent": "Mozilla/5.0"}, timeout=90):
+        mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
+        if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
+            try:
+                os.remove(raw_audio)
+            except OSError:
+                pass
+        print(f"[GFw YouTube OK] {title} -> {mp3_path}", flush=True)
+        return {
+            "title": str(title),
+            "file": mp3_path,
+            "url": youtube_url,
+            "duration": duration,
+        }
+
+    raise RuntimeError("دانلود فایل صوتی از لینک دریافتی GFw YouTube ناموفق بود.")
 
 def download_via_cobalt(youtube_url, out_path=None):
     """Fallback دانلود صوتی از یوتیوب با Cobalt API."""
@@ -663,67 +683,6 @@ def download_via_cobalt(youtube_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
 
 
-def download_via_soundcloud(query_or_url, out_path=None):
-    """دانلود صوتی از SoundCloud با yt-dlp (بدون محدودیت ربات یوتیوب روی سرورهای ابری)."""
-    target = (query_or_url or "").strip()
-    if not target:
-        raise RuntimeError("نام آهنگ یا لینک SoundCloud خالی است.")
-
-    is_sc_url = target.startswith(("http://", "https://")) and "soundcloud.com" in target.lower()
-    if target.startswith(("http://", "https://")) and not is_sc_url:
-        raise RuntimeError("لینک داده‌شده مربوط به SoundCloud نیست.")
-
-    search_target = target if is_sc_url else f"scsearch3:{target}"
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "noprogress": True,
-        "format": "bestaudio/best",
-        "outtmpl": os.path.join("downloads", "sc_%(id)s.%(ext)s"),
-        "retries": 2,
-        "fragment_retries": 2,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        },
-    }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(search_target, download=True)
-        if isinstance(info, dict) and "entries" in info:
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                raise RuntimeError(f"نتیجه‌ای در SoundCloud برای «{target}» پیدا نشد.")
-            info = entries[0]
-        raw_path = ydl.prepare_filename(info)
-
-    vid_id = info.get("id", "sc_music")
-    title = info.get("title") or target
-    url = info.get("webpage_url") or target
-    duration = int(info.get("duration") or 0)
-
-    dest_mp3 = out_path or os.path.join("downloads", f"sc_{vid_id}.mp3")
-    mp3_path = convert_video_to_mp3(raw_path, dest_mp3)
-
-    if os.path.exists(raw_path) and os.path.abspath(raw_path) != os.path.abspath(mp3_path):
-        try:
-            os.remove(raw_path)
-        except OSError:
-            pass
-
-    print(f"[SoundCloud OK] {title} -> {mp3_path}", flush=True)
-    return {
-        "title": title,
-        "file": mp3_path,
-        "url": url,
-        "duration": duration,
-    }
-
-
 def download_via_pytubefix(query_or_url, out_path=None):
     """دانلود صوتی از یوتیوب با کتابخانه pytubefix (جایگزین yt-dlp)."""
     from pytubefix import YouTube, Search
@@ -774,16 +733,40 @@ def download_via_pytubefix(query_or_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق pytubefix ناموفق بود.")
 
 
+def _quick_find_youtube_url(query):
+    """پیدا کردن سریع اولین لینک یوتیوب از روی نام آهنگ بدون yt-dlp."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    }
+    try:
+        search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
+        req = urllib.request.Request(search_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+    except Exception as e:
+        print(f"[Quick YT Search] error: {e}", flush=True)
+    return None
+
+
 def download_audio(query_or_url, out_path=None):
-    """دانلود سریع: اول SoundCloud (منبع اصلی)، سپس pytubefix و yt-dlp یوتیوب (و fallback به GFw YouTube و Cobalt)."""
-    is_http = (query_or_url or "").strip().startswith(("http://", "https://"))
-    is_sc = is_http and "soundcloud.com" in query_or_url.lower()
-    if (not is_http) or is_sc:
+    """دانلود سریع از یوتیوب: اول GFw YouTube API، سپس pytubefix، سپس yt-dlp با فرمت آزاد و Cobalt."""
+    target = (query_or_url or "").strip()
+    if _get_gfw_yt_key() and target:
         try:
-            print(f"[SoundCloud] Trying: {query_or_url}", flush=True)
-            return download_via_soundcloud(query_or_url, out_path=out_path)
-        except Exception as sc_err:
-            print(f"[SoundCloud] Failed: {sc_err}", flush=True)
+            yt_url = target if target.startswith(("http://", "https://")) else _quick_find_youtube_url(target)
+            if yt_url:
+                print(f"[GFw YouTube PRIMARY] Trying: {yt_url}", flush=True)
+                return download_via_gfw_youtube(yt_url, out_path=out_path)
+        except Exception as gfw_err:
+            print(f"[GFw YouTube PRIMARY] Failed: {gfw_err}", flush=True)
 
     try:
         print(f"[pytubefix] Trying: {query_or_url}", flush=True)
