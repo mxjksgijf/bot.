@@ -643,13 +643,68 @@ def download_via_cobalt(youtube_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
 
 
+def _find_youtube_url(query):
+    """یافتن اولین لینک مستقیم یوتیوب از روی نام آهنگ (بدون yt-dlp و بدون API Key)"""
+    query = (query or "").strip()
+    if not query:
+        return None
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    }
+
+    # روش ۱: جست‌وجوی مستقیم در صفحه نتایج یوتیوب
+    try:
+        search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
+        req = urllib.request.Request(search_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
+        if m:
+            url = f"https://www.youtube.com/watch?v={m.group(1)}"
+            print(f"[YT Search] Found via YouTube HTML: {url}", flush=True)
+            return url
+    except Exception as e:
+        print(f"[YT Search] YouTube HTML error: {e}", flush=True)
+
+    # روش ۲: fallback به DuckDuckGo HTML
+    try:
+        q_enc = urllib.parse.quote(f"site:youtube.com/watch {query}")
+        ddg_url = f"https://html.duckduckgo.com/html/?q={q_enc}"
+        req = urllib.request.Request(ddg_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r"youtube\.com(?:%2F|/)watch(?:%3F|\?)v(?:%3D|=)([A-Za-z0-9_-]{11})", html)
+        if m:
+            url = f"https://www.youtube.com/watch?v={m.group(1)}"
+            print(f"[YT Search] Found via DDG: {url}", flush=True)
+            return url
+    except Exception as e:
+        print(f"[YT Search] DDG error: {e}", flush=True)
+
+    return None
+
+
 def download_audio(query_or_url, out_path=None):
-    """دانلود مستقیم و فقط از وب‌سرویس GFw YouTube API (بدون yt-dlp و Cobalt)."""
+    """ابتدا نام آهنگ را به لینک یوتیوب تبدیل می‌کند و سپس فقط با GFw YouTube API دانلود می‌کند."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک یوتیوب خالی است.")
-    print(f"[GFw YouTube ONLY] Downloading: {target}", flush=True)
-    return download_via_gfw_youtube(target, out_path=out_path)
+
+    if target.startswith(("http://", "https://")):
+        youtube_url = target
+    else:
+        youtube_url = _find_youtube_url(target)
+        if not youtube_url:
+            raise RuntimeError(f"لینک یوتیوب برای «{target}» پیدا نشد.")
+
+    print(f"[GFw YouTube ONLY] Downloading URL: {youtube_url}", flush=True)
+    return download_via_gfw_youtube(youtube_url, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     vol = max(1, min(200, volume)) / 100.0
