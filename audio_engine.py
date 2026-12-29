@@ -57,7 +57,7 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
     return opts
 
 
-def convert_video_to_mp3(video_path, mp3_path=None):
+def convert_video_to_mp3(video_path, mp3_path=None, bitrate="192k"):
     """تبدیل فایل ویدیو/صدا به MP3 با ffmpeg"""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
@@ -67,7 +67,7 @@ def convert_video_to_mp3(video_path, mp3_path=None):
         "ffmpeg", "-y",
         "-i", video_path,
         "-vn",
-        "-ab", "192k",
+        "-ab", str(bitrate),
         "-ar", "44100",
         mp3_path,
     ]
@@ -342,11 +342,11 @@ def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     return ",".join(filters)
 
 
-def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0):
+def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate="192k"):
     af = build_ffmpeg_filter(volume, speed, bass, treble)
     cmd = ["ffmpeg", "-y"]
     if seek_sec > 0:
         cmd += ["-ss", str(seek_sec)]
-    cmd += ["-i", input_file, "-af", af, output_file]
+    cmd += ["-i", input_file, "-af", af, "-ab", str(bitrate), "-ar", "44100", output_file]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
