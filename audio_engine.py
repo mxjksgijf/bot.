@@ -247,18 +247,24 @@ def _get_gfw_yt_key():
     ).strip()
 
 
+def _mask_secret_url(url):
+    """مخفی‌کردن کلید API داخل آدرس قبل از چاپ در لاگ."""
+    return re.sub(r"((?:api_key|apikey|key)=)[^&\s]+", r"\1***", str(url), flags=re.I)
+
+
 def _http_get_json(url, headers=None, timeout=25):
     req_headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
+    safe_url = _mask_secret_url(url)
     req = urllib.request.Request(url, headers=req_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", resp.getcode())
             raw = resp.read().decode("utf-8", errors="ignore")
-            print(f"[HTTP {status}] {url}\n[RAW RESPONSE] {raw[:500]}", flush=True)
+            print(f"[HTTP {status}] {safe_url}\n[RAW RESPONSE] {raw[:500]}", flush=True)
             if not raw.strip():
-                raise RuntimeError(f"Empty response body (HTTP {status}) from {url}")
+                raise RuntimeError(f"Empty response body (HTTP {status}) from {safe_url}")
             return json.loads(raw)
     except urllib.error.HTTPError as e:
         err_body = ""
@@ -266,7 +272,7 @@ def _http_get_json(url, headers=None, timeout=25):
             err_body = e.read().decode("utf-8", errors="ignore")
         except Exception:
             pass
-        print(f"[HTTP ERROR {e.code}] {url}\n[RAW ERROR] {err_body[:500]}", flush=True)
+        print(f"[HTTP ERROR {e.code}] {safe_url}\n[RAW ERROR] {err_body[:500]}", flush=True)
         raise RuntimeError(f"HTTP {e.code}: {err_body[:200] or e.reason}")
 
 
@@ -548,9 +554,6 @@ def _extract_gfw_yt_audio(data):
     downloads = d_obj.get("downloads") or {}
     audio_list = downloads.get("audio") or []
 
-    if not audio_list:
-        return _extract_media_url(data), d_obj.get("title"), int(d_obj.get("duration") or 0)
-
     def _bitrate_num(item):
         q = str(item.get("quality") or "")
         m = re.search(r"(\d+)", q)
@@ -568,7 +571,14 @@ def _extract_gfw_yt_audio(data):
         best = max(valid_items, key=_bitrate_num)
         return best["url"], d_obj.get("title"), int(d_obj.get("duration") or 0)
 
-    return None, d_obj.get("title"), int(d_obj.get("duration") or 0)
+    # اولویت ۳: اگر audio خالی بود، از لینک video (کم‌حجم‌ترین ویدیو) استفاده کن
+    video_list = downloads.get("video") or []
+    valid_videos = [x for x in video_list if isinstance(x, dict) and x.get("url")]
+    if valid_videos:
+        best_vid = min(valid_videos, key=lambda x: int(x.get("size") or 999999999))
+        return best_vid["url"], d_obj.get("title"), int(d_obj.get("duration") or 0)
+
+    return _extract_media_url(data), d_obj.get("title"), int(d_obj.get("duration") or 0)
 
 
 def download_via_gfw_youtube(youtube_url, out_path=None):
