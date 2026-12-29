@@ -32,9 +32,9 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
         "noprogress": True,
         "source_address": "0.0.0.0",
         "geo_bypass": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "file_access_retries": 3,
+        "retries": 2,
+        "fragment_retries": 2,
+        "file_access_retries": 1,
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -649,24 +649,17 @@ def download_audio(query_or_url, out_path=None):
     مستقیم با GFw YouTube API دانلود می‌کند و اصلاً سراغ yt-dlp نمی‌رود.
     """
     is_url = query_or_url.startswith(("http://", "https://"))
-    search_target = query_or_url if is_url else f"ytsearch5:{query_or_url}"
+    search_target = query_or_url if is_url else f"ytsearch2:{query_or_url}"
 
     if is_url and _get_gfw_yt_key():
         print(f"[GFw YouTube PRIORITY] Direct download via GFw YouTube API for: {query_or_url}", flush=True)
         return download_via_gfw_youtube(query_or_url, out_path=out_path)
 
-    fmt_audio = "bestaudio/best/best*"
-    fmt_any = "bestaudio/best/bv*+ba/b/best*/worst"
+    fmt_audio = "bestaudio[ext=m4a]/bestaudio/best"
     attempts = [
-        (False, None, fmt_any),
-        (True, None, fmt_any),
-        (False, ["ios", "android", "tv"], fmt_any),
-        (True, ["tv"], fmt_any),
-        (True, ["ios", "android"], fmt_any),
-        (True, ["android", "tv"], fmt_any),
-        (True, ["mweb", "tv"], fmt_any),
-        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt_any),
-        (True, ["web", "web_safari"], fmt_audio),
+        (True, ["ios", "android"], fmt_audio),
+        (True, ["tv"], fmt_audio),
+        (False, None, fmt_audio),
     ]
 
     info = None
@@ -681,7 +674,7 @@ def download_audio(query_or_url, out_path=None):
             search_opts = _base_ydl_opts(use_cookies=use_cookies)
             search_opts.update({"extract_flat": "in_playlist"})
             try:
-                print(f"Searching YouTube (ytsearch5, cookies={use_cookies}) for: {query_or_url}", flush=True)
+                print(f"Searching YouTube (ytsearch2, cookies={use_cookies}) for: {query_or_url}", flush=True)
                 with yt_dlp.YoutubeDL(search_opts) as ydl:
                     res = ydl.extract_info(search_target, download=False)
                     entries = [e for e in (res.get("entries") or []) if e]
