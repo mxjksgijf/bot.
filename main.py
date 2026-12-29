@@ -41,6 +41,7 @@ class PlayerState:
         self.speed = 1.0
         self.bass = 0
         self.treble = 0
+        self.quality = 192
         self.position = 0
         self.voice_chat_id = None
         self.vc_conn = None
@@ -61,20 +62,54 @@ def format_time(seconds):
     m, s = divmod(seconds, 60)
     return f"{m:02d}:{s:02d}"
 
-def build_progress_text(title, source, elapsed, duration, status="در حال پخش ▶️"):
+def _make_bar(value, max_val=100, length=10, fill_char="■", empty_char="□"):
+    pct = max(0, min(100, int((value / max_val) * 100))) if max_val > 0 else 0
+    filled = max(0, min(length, int((pct / 100) * length)))
+    return fill_char * filled + empty_char * (length - filled), pct
+
+def build_progress_text(title, source, elapsed, duration, status="در حال پخش", requester="کاربر"):
     if duration and duration > 0:
         pct = min(100, int((elapsed / duration) * 100))
-        filled = min(12, int((elapsed / duration) * 12))
+        filled = min(16, int((elapsed / duration) * 16))
     else:
         pct = 0
         filled = 0
-    bar = "▓" * filled + "░" * (12 - filled)
+    prog_bar = "█" * filled + "░" * (16 - filled)
+
+    vol_val = int(getattr(player, "volume", 100))
+    vol_bar, _ = _make_bar(min(vol_val, 100), max_val=100, length=10)
+    vol_pct = vol_val
+    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0), max_val=100, length=10)
+    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0), max_val=100, length=10)
+
+    repeat_map = {"off": "خاموش", "track": "آهنگ", "list": "لیست"}
+    repeat_fa = repeat_map.get(getattr(player, "repeat", "off"), "خاموش")
+    queue_len = len(getattr(player, "queue", []))
+    speed = getattr(player, "speed", 1.0)
+    channel = os.getenv("CHANNEL_ID", "").strip()
+    channel_line = f"\n• کانال رسمی : {channel}" if channel else ""
+
+    now_str = time.strftime("%Y/%m/%d - %H:%M:%S")
     return (
-        f"{status}\n"
-        f"[{bar}] {pct}%\n"
-        f"⏱ {format_time(elapsed)} / {format_time(duration)}\n"
-        f"🎵 {title}\n"
-        f"🎤 منبع: {source}"
+        f"╭───── ⸝ Now ♪ Playing ⸝ ─────╮\n"
+        f"🎼 عنوان : 『 {title} 』\n\n"
+        f"📊 اطلاعات پخش\n"
+        f"• وضعیت : {status}\n"
+        f"• درخواست : {requester}\n"
+        f"• پخش در : گروه\n"
+        f"• دیتا : منبع : {source}\n"
+        f"• صف انتظار : {queue_len} موزیک \\ تکرار : {repeat_fa}\n"
+        f"• تایم : {now_str}\n\n"
+        f"🎚 اکولایزر و خروجی\n"
+        f"• قدرت صدا : [{vol_bar}] {vol_pct}%\n"
+        f"• کوبش (بیس) : [{bass_bar}] {bass_pct}%\n"
+        f"• شفافیت (تریبل) : [{treble_bar}] {treble_pct}%\n"
+        f"• کیفیت : {getattr(player, 'quality', 192)}kbps HQ • {speed}x\n\n"
+        f"{format_time(elapsed)} {prog_bar}\n"
+        f"{format_time(duration)} ({pct}%)\n"
+        f"       ⇄   ◃◃   ||   ▹▹   ↻"
+        f"{channel_line}\n"
+        f"╰─────────────────────────╯"
     )
 
 async def live_progress_updater(client, chat_guid, message_id, title, source, duration):
@@ -181,6 +216,7 @@ async def restart_with_effects(client, chat_guid, reply):
         bass=player.bass,
         treble=player.treble,
         seek_sec=seek_sec,
+        bitrate=f"{getattr(player, 'quality', 192)}k",
     )
 
     if not os.path.exists(fx_file):
@@ -412,6 +448,7 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊ولوم + عدد (۱ تا ۲۰۰)
 ┊سرعت + عدد (۱ تا ۵)
 ┊بیس / تریبل + عدد (۰ تا ۱۰۰)
+┊کیفیت + 128 / 192 / 320
 ┊ریست صدا
 
 📁 لیست شخصی
@@ -869,8 +906,20 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 await restart_with_effects(client, chat_guid, reply)
             else:
                 await reply(f"🎚 تریبل روی {player.treble} تنظیم شد.")
+    elif t.startswith("کیفیت "):
+        nums = re.findall(r"\d+", t)
+        if nums:
+            q = int(nums[0])
+            if q not in (128, 192, 320):
+                return await reply("❌ کیفیت مجاز فقط 128، 192 یا 320 است.")
+            player.quality = q
+            if player.current and chat_guid in ACTIVE_TASKS:
+                await reply(f"🎧 در حال تنظیم کیفیت روی {player.quality}kbps ...")
+                await restart_with_effects(client, chat_guid, reply)
+            else:
+                await reply(f"🎧 کیفیت خروجی روی {player.quality}kbps تنظیم شد.")
     elif t == "ریست صدا":
-        player.volume, player.speed, player.bass, player.treble = 100, 1.0, 0, 0
+        player.volume, player.speed, player.bass, player.treble, player.quality = 100, 1.0, 0, 0, 192
         if player.current and chat_guid in ACTIVE_TASKS:
             await reply("♻️ تنظیمات صدا به حالت پیش‌فرض بازگشت و اعمال شد.")
             await restart_with_effects(client, chat_guid, reply)
