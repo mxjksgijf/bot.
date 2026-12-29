@@ -219,7 +219,7 @@ def download_via_cobalt(youtube_url, out_path=None):
     if env_url:
         instances.append(env_url)
     # سرورهای عمومی Cobalt (در صورت محدودیت یکی، بعدی تست می‌شود)
-    for pub in ("https://api.cobalt.tools", "https://cobalt-api.kwiatekmiki.com"):
+    for pub in ("https://api.cobalt.tools",):
         if pub not in instances:
             instances.append(pub)
 
@@ -285,15 +285,16 @@ def download_audio(query_or_url, out_path=None):
     is_url = query_or_url.startswith(("http://", "https://"))
     search_target = query_or_url if is_url else f"ytsearch5:{query_or_url}"
 
-    fmt = "bestaudio/best/best*"
+    fmt_audio = "bestaudio/best/best*"
+    fmt_any = "bestaudio/best/bv*+ba/b/best*/worst"
     attempts = [
-        (True, ["android", "tv"], fmt),
-        (True, ["android", "tv", "mweb"], fmt),
-        (False, ["android", "tv", "mweb"], fmt),
-        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt),
-        (True, ["web", "web_safari"], fmt),
-        (True, None, fmt),
-        (False, None, fmt),
+        (True, ["android", "tv"], fmt_any),
+        (True, ["android", "tv", "mweb"], fmt_any),
+        (False, ["android", "tv", "mweb"], fmt_any),
+        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt_any),
+        (True, ["web", "web_safari"], fmt_audio),
+        (True, None, fmt_any),
+        (False, None, fmt_any),
     ]
 
     info = None
@@ -367,6 +368,7 @@ def download_audio(query_or_url, out_path=None):
             print(f"Candidate {idx} failed on all clients; trying next candidate...", flush=True)
 
     if info is None or not video_path:
+        ytdlp_error = last_error
         # Fallback به Cobalt API در صورت شکست yt-dlp (مثلاً خطای DRM یا not a bot)
         cobalt_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
         if cobalt_candidates:
@@ -375,9 +377,8 @@ def download_audio(query_or_url, out_path=None):
                 try:
                     return download_via_cobalt(c_url, out_path=out_path)
                 except Exception as c_err:
-                    last_error = c_err
                     print(f"[Cobalt] Candidate failed ({c_url}): {c_err}", flush=True)
-        raise last_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
+        raise ytdlp_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
 
     vid_id = info.get("id", "music")
     title = info.get("title") or query_or_url
