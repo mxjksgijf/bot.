@@ -199,12 +199,68 @@ def search_musicbrainz_music(query, max_results=5):
     return results
 
 
+def search_parssource_music(query, max_results=5):
+    """جست‌وجوی آهنگ با وب‌سرویس رایگان apis.parssource.ir/smusic/ (بدون نیاز به API Key)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    results = []
+    try:
+        base = PARSSOURCE_MUSIC_BASE
+        sep = "&" if "?" in base else "?"
+        api_url = f"{base}{sep}q={urllib.parse.quote(q)}"
+        data = _http_get_json(api_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=15)
+
+        items = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            for k in ("results", "data", "items", "songs", "tracks", "result", "music", "musics"):
+                v = data.get(k)
+                if isinstance(v, list) and v:
+                    items = v
+                    break
+                elif isinstance(v, dict):
+                    for kk in ("results", "items", "songs", "tracks", "musics"):
+                        if isinstance(v.get(kk), list) and v.get(kk):
+                            items = v[kk]
+                            break
+                    if not items:
+                        items = [v]
+                    break
+            if not items:
+                items = [data]
+
+        for item in items[:max_results]:
+            if not isinstance(item, dict):
+                continue
+            dl_url, title, duration = _extract_parssource_track(item, fallback_title=q)
+            if dl_url:
+                results.append({
+                    "id": len(results) + 1,
+                    "title": str(title or q),
+                    "url": dl_url,
+                    "duration": int(duration or 0),
+                    "source": "ParsSource",
+                    "preview": dl_url if str(dl_url).lower().endswith(".mp3") else "",
+                })
+    except Exception as e:
+        print(f"ParsSource Search Error: {e}", flush=True)
+    return results
+
+
 def google_search_music(query, max_results=5):
     """دستور سرچ:
-    1) جست‌وجو با Deezer API (بدون نیاز به API Key و بدون محدودیت دیتاسنتر)
-    2) Fallback به iTunes Search API
-    3) Fallback به MusicBrainz API
+    1) جست‌وجو با ParsSource API (apis.parssource.ir/smusic/)
+    2) Fallback به Deezer API
+    3) Fallback به iTunes Search API
+    4) Fallback به MusicBrainz API
     """
+    results = search_parssource_music(query, max_results=max_results)
+    if results:
+        print(f"Search OK via ParsSource: {len(results)} results", flush=True)
+        return results
+
     results = search_deezer_music(query, max_results=max_results)
     if results:
         print(f"Search OK via Deezer: {len(results)} results", flush=True)
@@ -743,6 +799,156 @@ def download_via_pytubefix(query_or_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق pytubefix ناموفق بود.")
 
 
+PARSSOURCE_MUSIC_BASE = os.getenv("PARSSOURCE_MUSIC_BASE", "https://apis.parssource.ir/smusic/").strip()
+
+
+def _extract_parssource_track(data, fallback_title=""):
+    """استخراج بهترین لینک دانلود MP3 (اولویت با ۱۲۸، سپس ۳۲۰) از ساختارهای مختلف JSON در apis.parssource.ir."""
+    def _pick_url_from_dict(d):
+        if not isinstance(d, dict):
+            return None
+        # اولویت با کلیدهای کیفیت 128
+        for k in ("128", "mp3_128", "link_128", "url_128", "dl_128", "quality_128", "audio_128"):
+            v = d.get(k)
+            if isinstance(v, str) and v.startswith(("http://", "https://")):
+                return v
+        # اولویت بعدی: کیفیت 320
+        for k in ("320", "mp3_320", "link_320", "url_320", "dl_320", "quality_320", "audio_320"):
+            v = d.get(k)
+            if isinstance(v, str) and v.startswith(("http://", "https://")):
+                return v
+        # کلیدهای مستقیم دانلود
+        for k in ("download_url", "mp3_url", "audio_url", "dl", "download", "mp3", "url", "link", "file", "src"):
+            v = d.get(k)
+            if isinstance(v, str) and v.startswith(("http://", "https://")):
+                low = v.lower()
+                if any(ext in low for ext in (".mp3", ".m4a", ".ogg", ".wav", "download", "audio")) or k in ("download_url", "mp3_url", "audio_url", "dl", "mp3"):
+                    return v
+        # جست‌وجو داخل دیکشنری‌های تو در تو (مثل links, downloads, qualities)
+        for k in ("links", "downloads", "qualities", "download_links", "files", "audio"):
+            v = d.get(k)
+            if isinstance(v, dict):
+                found = _pick_url_from_dict(v)
+                if found:
+                    return found
+            elif isinstance(v, list):
+                # سعی برای پیدا کردن 128 سپس 320 سپس اولین لینک
+                for pref in ("128", "320", ""):
+                    for item in v:
+                        if isinstance(item, dict):
+                            q = str(item.get("quality") or item.get("bitrate") or item.get("label") or "")
+                            u = item.get("url") or item.get("link") or item.get("download_url")
+                            if isinstance(u, str) and u.startswith(("http://", "https://")):
+                                if not pref or pref in q or pref in u:
+                                    return u
+                        elif isinstance(item, str) and item.startswith(("http://", "https://")) and (not pref or pref in item):
+                            return item
+        return None
+
+    def _get_title(d):
+        if not isinstance(d, dict):
+            return fallback_title
+        t = (d.get("title") or d.get("name") or d.get("song") or d.get("track") or "").strip()
+        a = d.get("artist") or d.get("singer") or ""
+        if isinstance(a, dict):
+            a = (a.get("name") or "").strip()
+        else:
+            a = str(a).strip()
+        if a and t and a.lower() not in t.lower():
+            return f"{a} - {t}"
+        return t or fallback_title
+
+    candidates = []
+    if isinstance(data, list):
+        candidates = data
+    elif isinstance(data, dict):
+        for k in ("results", "data", "items", "songs", "tracks", "result", "music", "musics"):
+            v = data.get(k)
+            if isinstance(v, list) and v:
+                candidates = v
+                break
+            elif isinstance(v, dict):
+                candidates.append(v)
+                for kk in ("results", "items", "songs", "tracks", "musics"):
+                    if isinstance(v.get(kk), list) and v.get(kk):
+                        candidates = v[kk]
+                        break
+        if not candidates:
+            candidates = [data]
+
+    for item in candidates:
+        dl_url = _pick_url_from_dict(item)
+        if dl_url:
+            dur = 0
+            if isinstance(item, dict):
+                try:
+                    dur = int(item.get("duration") or 0)
+                except (ValueError, TypeError):
+                    dur = 0
+            return dl_url, _get_title(item), dur
+
+    # آخرین تلاش: جست‌وجوی بازگشتی برای اولین لینک mp3
+    def _find_any_mp3(obj):
+        if isinstance(obj, str) and obj.startswith(("http://", "https://")) and ".mp3" in obj.lower():
+            return obj
+        if isinstance(obj, dict):
+            for v in obj.values():
+                f = _find_any_mp3(v)
+                if f:
+                    return f
+        if isinstance(obj, list):
+            for v in obj:
+                f = _find_any_mp3(v)
+                if f:
+                    return f
+        return None
+
+    return _find_any_mp3(data), fallback_title, 0
+
+
+def download_via_parssource(query, out_path=None):
+    """دانلود مستقیم MP3 از وب‌سرویس رایگان apis.parssource.ir/smusic/ (بدون محدودیت ربات یوتیوب)."""
+    q = (query or "").strip()
+    if not q:
+        raise RuntimeError("نام آهنگ برای جست‌وجو در ParsSource خالی است.")
+
+    base = PARSSOURCE_MUSIC_BASE
+    sep = "&" if "?" in base else "?"
+    api_url = f"{base}{sep}q={urllib.parse.quote(q)}"
+
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+    }
+
+    print(f"[ParsSource] Calling {api_url}", flush=True)
+    data = _http_get_json(api_url, headers=headers, timeout=25)
+    dl_url, title, duration = _extract_parssource_track(data, fallback_title=q)
+    if not dl_url:
+        raise RuntimeError(f"ParsSource پاسخ بدون لینک دانلود MP3 داد: {str(data)[:220]}")
+
+    safe_id = abs(hash(dl_url)) % 10000000
+    raw_file = os.path.join("downloads", f"ps_{safe_id}.mp3")
+    dest_mp3 = out_path or os.path.join("downloads", f"ps_{safe_id}_ready.mp3")
+
+    if _download_binary(dl_url, raw_file, headers={"User-Agent": "Mozilla/5.0"}, timeout=90):
+        mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+        if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
+            try:
+                os.remove(raw_file)
+            except OSError:
+                pass
+        print(f"[ParsSource OK] {title} -> {mp3_path}", flush=True)
+        return {
+            "title": str(title),
+            "file": mp3_path,
+            "url": dl_url,
+            "duration": duration,
+        }
+
+    raise RuntimeError("دانلود فایل صوتی از لینک دریافتی ParsSource ناموفق بود.")
+
+
 def _quick_find_youtube_url(query):
     """پیدا کردن سریع اولین لینک یوتیوب از روی نام آهنگ بدون yt-dlp."""
     headers = {
@@ -767,137 +973,13 @@ def _quick_find_youtube_url(query):
 
 
 def download_audio(query_or_url, out_path=None):
-    """دانلود سریع از یوتیوب: اول GFw YouTube API، سپس pytubefix، سپس yt-dlp با فرمت آزاد و Cobalt."""
+    """دانلود و پخش فقط از وب‌سرویس ParsSource (اولین نتیجه)."""
     target = (query_or_url or "").strip()
-    if _get_gfw_yt_key() and target:
-        try:
-            yt_url = target if target.startswith(("http://", "https://")) else _quick_find_youtube_url(target)
-            if yt_url:
-                print(f"[GFw YouTube PRIMARY] Trying: {yt_url}", flush=True)
-                return download_via_gfw_youtube(yt_url, out_path=out_path)
-        except Exception as gfw_err:
-            print(f"[GFw YouTube PRIMARY] Failed: {gfw_err}", flush=True)
+    if not target:
+        raise RuntimeError("نام آهنگ خالی است.")
 
-    try:
-        print(f"[pytubefix] Trying: {query_or_url}", flush=True)
-        return download_via_pytubefix(query_or_url, out_path=out_path)
-    except Exception as ptf_err:
-        print(f"[pytubefix] Failed: {ptf_err}", flush=True)
-
-    is_url = query_or_url.startswith(("http://", "https://"))
-    search_target = query_or_url if is_url else f"ytsearch3:{query_or_url}"
-
-    fmt_any = "bestaudio/best/bv*+ba/b/worst"
-    attempts = [
-        (True, ["ios", "android"], fmt_any),
-        (True, ["tv"], fmt_any),
-        (True, None, fmt_any),
-        (False, None, fmt_any),
-    ]
-
-    info = None
-    video_path = None
-    last_error = None
-
-    candidate_urls = []
-    if is_url:
-        candidate_urls = [query_or_url]
-    else:
-        for use_cookies in (True, False):
-            search_opts = _base_ydl_opts(use_cookies=use_cookies)
-            search_opts.update({"extract_flat": "in_playlist"})
-            try:
-                print(f"Searching YouTube (ytsearch3, cookies={use_cookies}) for: {query_or_url}", flush=True)
-                with yt_dlp.YoutubeDL(search_opts) as ydl:
-                    res = ydl.extract_info(search_target, download=False)
-                    entries = [e for e in (res.get("entries") or []) if e]
-                    for e in entries:
-                        vid_url = e.get("url") or e.get("webpage_url")
-                        if vid_url:
-                            if not vid_url.startswith("http"):
-                                vid_url = f"https://www.youtube.com/watch?v={vid_url}"
-                            candidate_urls.append(vid_url)
-                if candidate_urls:
-                    print(f"Found {len(candidate_urls)} YouTube candidates.", flush=True)
-                    break
-            except Exception as e:
-                last_error = e
-                print(f"YouTube search failed (cookies={use_cookies}): {e}", flush=True)
-
-        if not candidate_urls:
-            candidate_urls = [search_target]
-
-    for idx, target in enumerate(candidate_urls, start=1):
-        print(f"--- Candidate {idx}/{len(candidate_urls)}: {target} ---", flush=True)
-        for use_cookies, clients, attempt_fmt in attempts:
-            ydl_opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients)
-            ydl_opts.update({
-                "format": attempt_fmt,
-                "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
-            })
-            label = f"cookies={use_cookies}, clients={clients or 'default'}"
-            try:
-                print(f"Trying YouTube yt-dlp ({label}) on {target}...", flush=True)
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    extracted = ydl.extract_info(target, download=True)
-                    if isinstance(extracted, dict) and "entries" in extracted:
-                        entries = [e for e in (extracted.get("entries") or []) if e]
-                        if not entries:
-                            raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
-                        extracted = entries[0]
-                    video_path = ydl.prepare_filename(extracted)
-                    info = extracted
-                print(f"YouTube yt-dlp OK ({label}) [candidate {idx}]", flush=True)
-                break
-            except Exception as e:
-                last_error = e
-                print(f"YouTube yt-dlp failed ({label}): {e}", flush=True)
-
-        if info is not None and video_path:
-            break
-        if idx < len(candidate_urls):
-            print(f"Candidate {idx} failed on all clients; trying next candidate...", flush=True)
-
-    if info is None or not video_path:
-        ytdlp_error = last_error
-        fallback_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
-        if fallback_candidates and _get_gfw_yt_key():
-            print(f"All yt-dlp attempts failed; trying GFw YouTube API fallback...", flush=True)
-            for g_url in fallback_candidates:
-                try:
-                    return download_via_gfw_youtube(g_url, out_path=out_path)
-                except Exception as g_err:
-                    print(f"[GFw YouTube] Candidate failed ({g_url}): {g_err}", flush=True)
-        if fallback_candidates:
-            print(f"All yt-dlp attempts failed; trying Cobalt API fallback...", flush=True)
-            for c_url in fallback_candidates:
-                try:
-                    return download_via_cobalt(c_url, out_path=out_path)
-                except Exception as c_err:
-                    print(f"[Cobalt] Candidate failed ({c_url}): {c_err}", flush=True)
-        raise ytdlp_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
-
-    vid_id = info.get("id", "music")
-    title = info.get("title") or query_or_url
-    url = info.get("webpage_url") or query_or_url
-    duration = info.get("duration") or 0
-
-    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
-    mp3_path = convert_video_to_mp3(video_path, dest_mp3)
-
-    if os.path.exists(video_path) and os.path.abspath(video_path) != os.path.abspath(mp3_path):
-        try:
-            os.remove(video_path)
-        except OSError:
-            pass
-
-    print(f"YT Video -> MP3 OK: {title} ({mp3_path})", flush=True)
-    return {
-        "title": title,
-        "file": mp3_path,
-        "url": url,
-        "duration": duration,
-    }
+    print(f"[ParsSource ONLY] Searching and downloading first result for: {target}", flush=True)
+    return download_via_parssource(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     vol = max(1, min(200, volume)) / 100.0
