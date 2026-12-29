@@ -764,43 +764,22 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         if not query:
             await reply("❌ نام آهنگ را بعد از دستور بنویسید.")
             return
-        await reply(f"🔎 در حال جست‌وجو و دانلود از اسپاتیفای: {query} ...")
+        await reply(f"🔎 در حال جست‌وجو و دانلود از اسپاتیفای (GFw API): {query} ...")
         try:
-            # اولویت ۱: استفاده مستقیم از وب‌سرویس GFw Spotify API
-            try:
-                track = await asyncio.to_thread(download_via_gfw_spotify, query)
-                player.current = track
-                await play_track_file(
-                    client,
-                    chat_guid,
-                    reply,
-                    track.get("file"),
-                    track.get("title") or query,
-                    track.get("duration") or 0,
-                    source="Spotify (GFw)",
-                )
-                return
-            except Exception as gfw_err:
-                print(f"[GFw Spotify fallback to yt-dlp] {gfw_err}", flush=True)
-
-            # اولویت ۲ (در صورت خطای وب‌سرویس): روش قبلی
-            sp_title, sp_url = await asyncio.to_thread(search_spotify_track, query)
-            search_term = sp_title or query
-            if sp_title:
-                await reply(f"🎵 پیدا شد در اسپاتیفای: {sp_title}\n⏳ در حال دانلود و پخش ...")
-            track = await asyncio.to_thread(download_audio, search_term)
+            # فقط استفاده مستقیم از وب‌سرویس GFw Spotify API (بدون رفتن سراغ یوتیوب)
+            track = await asyncio.to_thread(download_via_gfw_spotify, query)
             player.current = track
             await play_track_file(
                 client,
                 chat_guid,
                 reply,
                 track.get("file"),
-                sp_title or track.get("title") or query,
+                track.get("title") or query,
                 track.get("duration") or 0,
-                source="Spotify",
+                source="Spotify (GFw)",
             )
         except Exception as e:
-            await reply(f"❌ خطا در پخش از اسپاتیفای: {e}")
+            await reply(f"❌ خطا در وب‌سرویس اسپاتیفای (GFw): {e}")
 
     elif t.startswith("پخش "):
         query = t.replace("پخش ", "", 1).strip()
