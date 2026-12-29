@@ -484,7 +484,8 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊لیست ویژه | لیست ادمین"""
 
 def fa_to_en_digits(text):
-    return text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹يك", "0123456789یک")
+    return text.translate(trans)
 
 def to_plain_dict(obj):
     """تبدیل خروجی rubpy به dict بدون خطای callable بودن to_dict"""
@@ -897,15 +898,17 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 await restart_with_effects(client, chat_guid, reply)
             else:
                 await reply(f"🎚 بیس روی {player.bass} تنظیم شد.")
-    elif t.startswith("تریبل "):
+    elif re.match(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", t, re.I):
         nums = re.findall(r"\d+", t)
         if nums:
             player.treble = max(0, min(100, int(nums[0])))
             if player.current and chat_guid in ACTIVE_TASKS:
-                await reply(f"🎚 در حال تنظیم تریبل روی {player.treble} ...")
+                await reply(f"🎚 در حال تنظیم تریبل روی {player.treble}% ...")
                 await restart_with_effects(client, chat_guid, reply)
             else:
-                await reply(f"🎚 تریبل روی {player.treble} تنظیم شد.")
+                await reply(f"🎚 تریبل روی {player.treble}% تنظیم شد.")
+        else:
+            await reply(f"🎚 تریبل فعلی: {player.treble}%\nمثال تنظیم: تریبل 50 (بین 0 تا 100)")
     elif t.startswith("کیفیت "):
         nums = re.findall(r"\d+", t)
         if nums:
