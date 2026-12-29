@@ -3,7 +3,6 @@ import os
 import re
 import subprocess
 import urllib.parse
-import urllib.error
 import urllib.request
 import yt_dlp
 
@@ -33,9 +32,9 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
         "noprogress": True,
         "source_address": "0.0.0.0",
         "geo_bypass": True,
-        "retries": 2,
-        "fragment_retries": 2,
-        "file_access_retries": 1,
+        "retries": 5,
+        "fragment_retries": 5,
+        "file_access_retries": 3,
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -71,8 +70,8 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
     return opts
 
 
-def convert_video_to_mp3(video_path, mp3_path=None, bitrate="128k"):
-    """تبدیل سبک و استاندارد فایل صوتی برای ویس‌چت (رفع خش و قطع و وصلی)"""
+def convert_video_to_mp3(video_path, mp3_path=None, bitrate="192k"):
+    """تبدیل فایل ویدیو/صدا به MP3 با ffmpeg"""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
         mp3_path = f"{base}.mp3"
@@ -81,10 +80,8 @@ def convert_video_to_mp3(video_path, mp3_path=None, bitrate="128k"):
         "ffmpeg", "-y",
         "-i", video_path,
         "-vn",
-        "-af", "alimiter=limit=0.95",
         "-ab", str(bitrate),
-        "-ar", "48000",
-        "-ac", "2",
+        "-ar", "44100",
         mp3_path,
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -228,7 +225,7 @@ def google_search_music(query, max_results=5):
 
 # ---------------- GFw API (Spotify & YouTube) ----------------
 GFW_SPOTIFY_BASE = os.getenv("GFW_SPOTIFY_BASE", "https://api.gfwdev.ir/v1/spotify").strip().rstrip("/")
-GFW_YT_BASE = os.getenv("GFW_YT_BASE", "https://api.gfwdev.ir").strip().rstrip("/")
+GFW_YT_BASE = os.getenv("GFW_YT_BASE", "http://api.gfwdev.ir").strip().rstrip("/")
 
 
 def _get_gfw_spotify_key():
@@ -252,22 +249,8 @@ def _http_get_json(url, headers=None, timeout=25):
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", resp.getcode())
-            raw = resp.read().decode("utf-8", errors="ignore")
-            print(f"[HTTP {status}] {url}\n[RAW RESPONSE] {raw[:500]}", flush=True)
-            if not raw.strip():
-                raise RuntimeError(f"Empty response body (HTTP {status}) from {url}")
-            return json.loads(raw)
-    except urllib.error.HTTPError as e:
-        err_body = ""
-        try:
-            err_body = e.read().decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-        print(f"[HTTP ERROR {e.code}] {url}\n[RAW ERROR] {err_body[:500]}", flush=True)
-        raise RuntimeError(f"HTTP {e.code}: {err_body[:200] or e.reason}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
 def _download_binary(url, dest_path, headers=None, timeout=90):
@@ -399,12 +382,15 @@ def _extract_spotify_track_url(text):
     """استخراج اولین لینک استاندارد open.spotify.com/track/... از متن یا HTML."""
     if not text:
         return None
+    # حالت مستقیم
     m = re.search(r"https?://open\.spotify\.com/track/([A-Za-z0-9]{15,30})", text)
     if m:
         return f"https://open.spotify.com/track/{m.group(1)}"
+    # حالت URL-encoded
     m_enc = re.search(r"open\.spotify\.com%2Ftrack%2F([A-Za-z0-9]{15,30})", text, re.I)
     if m_enc:
         return f"https://open.spotify.com/track/{m_enc.group(1)}"
+    # حالت نسبی
     m_rel = re.search(r"""/track/([A-Za-z0-9]{20,24})(?:[?&#"'\s/]|$)""", text)
     if m_rel:
         return f"https://open.spotify.com/track/{m_rel.group(1)}"
@@ -417,6 +403,7 @@ def _find_spotify_track_url(query):
     if not query:
         return None
 
+    # جمع‌آوری عنوان‌های دقیق‌تر/انگلیسی از Deezer و iTunes (بدون ارسال به Odesli)
     search_queries = [query]
     for search_fn, label in ((search_deezer_music, "Deezer"), (search_itunes_music, "iTunes")):
         try:
@@ -428,6 +415,7 @@ def _find_spotify_track_url(query):
         except Exception as e:
             print(f"[GFw Spotify] {label} title lookup error: {e}", flush=True)
 
+    # روش ۱: جست‌وجوی HTML در Bing و DuckDuckGo Lite/HTML با کوئری اصلی و عنوان دقیق‌تر
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -455,6 +443,7 @@ def _find_spotify_track_url(query):
             except Exception as e:
                 print(f"[GFw Spotify] {eng_name} search error: {e}", flush=True)
 
+    # روش ۲: جست‌وجوی متن در GFw Music Search API (در صورت تنظیم کلید)
     if _get_gfw_music_search_key():
         try:
             gfw_items = search_gfw_music(query, max_results=5)
@@ -466,6 +455,7 @@ def _find_spotify_track_url(query):
         except Exception as e:
             print(f"[GFw Spotify] GFw Music Search lookup error: {e}", flush=True)
 
+    # روش ۳: جست‌وجوی مستقیم در open.spotify.com/search به عنوان آخرین تلاش
     for q in search_queries[:2]:
         try:
             search_url = "https://open.spotify.com/search/" + urllib.parse.quote(q)
@@ -540,7 +530,7 @@ def download_via_gfw_spotify(query_or_url, out_path=None):
 
 
 def download_via_gfw_youtube(youtube_url, out_path=None):
-    """دانلود صوتی از یوتیوب با وب‌سرویس GFw YouTube API (همراه با تست https و api_key و چاپ پاسخ خام)."""
+    """دانلود صوتی از یوتیوب با وب‌سرویس GFw YouTube API."""
     api_key = _get_gfw_yt_key()
     if not api_key:
         raise RuntimeError("متغیر محیطی GFW_YT_API_KEY در Railway تنظیم نشده است.")
@@ -551,17 +541,11 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     }
     u_enc = urllib.parse.quote(youtube_url, safe="")
     k_enc = urllib.parse.quote(api_key, safe="")
-
-    base_https = GFW_YT_BASE.replace("http://", "https://", 1) if GFW_YT_BASE.startswith("http://") else GFW_YT_BASE
     endpoints = [
-        f"{base_https}/v1/youtube/download?url={u_enc}&api_key={k_enc}",
-        f"{base_https}/v1/youtube/download?url={u_enc}&type=audio&api_key={k_enc}",
-        f"{base_https}/v1/youtube/download?url={u_enc}&type=audio&key={k_enc}",
-        f"{base_https}/v1/youtube?url={u_enc}&type=audio&api_key={k_enc}",
-        f"{base_https}/v1/youtube?url={u_enc}&type=audio&key={k_enc}",
-        f"{base_https}/youtube?url={u_enc}&format=mp3&api_key={k_enc}",
-        f"{base_https}/youtube?url={u_enc}&format=mp3&key={k_enc}",
-        f"{base_https}/download?url={u_enc}&format=mp3&api_key={k_enc}",
+        f"{GFW_YT_BASE}/v1/youtube/download?url={u_enc}&type=audio&key={k_enc}",
+        f"{GFW_YT_BASE}/v1/youtube?url={u_enc}&type=audio&key={k_enc}",
+        f"{GFW_YT_BASE}/youtube?url={u_enc}&format=mp3&key={k_enc}",
+        f"{GFW_YT_BASE}/download?url={u_enc}&format=mp3&key={k_enc}",
     ]
 
     last_err = None
@@ -598,12 +582,17 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
 
     raise last_err or RuntimeError("دانلود از وب‌سرویس GFw YouTube ناموفق بود.")
 
+
 def download_via_cobalt(youtube_url, out_path=None):
-    """Fallback دانلود صوتی از یوتیوب با Cobalt API."""
+    """Fallback دانلود صوتی از یوتیوب با Cobalt API (بدون نیاز به کوکی یا اکانت تلگرام).
+    از متغیر محیطی COBALT_API_URL (در صورت تنظیم) استفاده می‌کند؛ در غیر این صورت
+    چند سرور عمومی شناخته‌شده Cobalt را به ترتیب امتحان می‌کند.
+    """
     env_url = os.getenv("COBALT_API_URL", "").strip().rstrip("/")
     instances = []
     if env_url:
         instances.append(env_url)
+    # سرورهای عمومی Cobalt (در صورت محدودیت یکی، بعدی تست می‌شود)
     for pub in ("https://api.cobalt.tools",):
         if pub not in instances:
             instances.append(pub)
@@ -612,7 +601,7 @@ def download_via_cobalt(youtube_url, out_path=None):
         "url": youtube_url,
         "downloadMode": "audio",
         "audioFormat": "mp3",
-        "audioBitrate": "128",
+        "audioBitrate": "192",
     }).encode("utf-8")
 
     last_err = None
@@ -663,68 +652,147 @@ def download_via_cobalt(youtube_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
 
 
-def _find_youtube_url(query):
-    """یافتن اولین لینک مستقیم یوتیوب از روی نام آهنگ (بدون yt-dlp و بدون API Key)"""
-    query = (query or "").strip()
-    if not query:
-        return None
+def download_audio(query_or_url, out_path=None):
+    """دستور پخش:
+    اگر لینک مستقیم یوتیوب باشد و GFW_YT_API_KEY تنظیم شده باشد،
+    مستقیم با GFw YouTube API دانلود می‌کند و اصلاً سراغ yt-dlp نمی‌رود.
+    """
+    is_url = query_or_url.startswith(("http://", "https://"))
+    search_target = query_or_url if is_url else f"ytsearch5:{query_or_url}"
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    # اولویت اول مستقیم: GFw YouTube API (بدون استفاده از yt-dlp)
+    if is_url and _get_gfw_yt_key():
+        print(f"[GFw YouTube PRIORITY] Direct download via GFw YouTube API for: {query_or_url}", flush=True)
+        return download_via_gfw_youtube(query_or_url, out_path=out_path)
+
+    fmt_audio = "bestaudio/best/best*"
+    fmt_any = "bestaudio/best/bv*+ba/b/best*/worst"
+    attempts = [
+        (False, None, fmt_any),
+        (True, None, fmt_any),
+        (False, ["ios", "android", "tv"], fmt_any),
+        (True, ["tv"], fmt_any),
+        (True, ["ios", "android"], fmt_any),
+        (True, ["android", "tv"], fmt_any),
+        (True, ["mweb", "tv"], fmt_any),
+        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt_any),
+        (True, ["web", "web_safari"], fmt_audio),
+    ]
+
+    info = None
+    video_path = None
+    last_error = None
+
+    # ابتدا لیست لینک‌های نتایج (حداکثر ۵ مورد) را می‌گیریم
+    candidate_urls = []
+    if is_url:
+        candidate_urls = [query_or_url]
+    else:
+        for use_cookies in (True, False):
+            search_opts = _base_ydl_opts(use_cookies=use_cookies)
+            search_opts.update({"extract_flat": "in_playlist"})
+            try:
+                print(f"Searching YouTube (ytsearch5, cookies={use_cookies}) for: {query_or_url}", flush=True)
+                with yt_dlp.YoutubeDL(search_opts) as ydl:
+                    res = ydl.extract_info(search_target, download=False)
+                    entries = [e for e in (res.get("entries") or []) if e]
+                    for e in entries:
+                        vid_url = e.get("url") or e.get("webpage_url")
+                        if vid_url:
+                            if not vid_url.startswith("http"):
+                                vid_url = f"https://www.youtube.com/watch?v={vid_url}"
+                            candidate_urls.append(vid_url)
+                if candidate_urls:
+                    print(f"Found {len(candidate_urls)} YouTube candidates.", flush=True)
+                    break
+            except Exception as e:
+                last_error = e
+                print(f"YouTube search failed (cookies={use_cookies}): {e}", flush=True)
+
+        if not candidate_urls:
+            candidate_urls = [search_target]
+
+    # روی هر نتیجه به ترتیب تلاش می‌کنیم؛ در صورت DRM یا خطا، سراغ بعدی می‌رویم
+    for idx, target in enumerate(candidate_urls, start=1):
+        print(f"--- Candidate {idx}/{len(candidate_urls)}: {target} ---", flush=True)
+        drm_blocked = False
+        for use_cookies, clients, attempt_fmt in attempts:
+            ydl_opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients)
+            ydl_opts.update({
+                "format": attempt_fmt,
+                "outtmpl": os.path.join("downloads", "%(id)s.%(ext)s"),
+            })
+            label = f"cookies={use_cookies}, clients={clients or 'default'}"
+            try:
+                print(f"Trying YouTube yt-dlp ({label}) on {target}...", flush=True)
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    extracted = ydl.extract_info(target, download=True)
+                    if isinstance(extracted, dict) and "entries" in extracted:
+                        entries = [e for e in (extracted.get("entries") or []) if e]
+                        if not entries:
+                            raise RuntimeError("ویدیویی در یوتیوب پیدا نشد.")
+                        extracted = entries[0]
+                    video_path = ydl.prepare_filename(extracted)
+                    info = extracted
+                print(f"YouTube yt-dlp OK ({label}) [candidate {idx}]", flush=True)
+                break
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                print(f"YouTube yt-dlp failed ({label}): {err_str}", flush=True)
+                if "DRM protected" in err_str:
+                    drm_blocked = True
+                    print(f"DRM error on ({label}) for candidate {idx}; trying next client...", flush=True)
+
+        if info is not None and video_path:
+            break
+        if idx < len(candidate_urls):
+            print(f"Candidate {idx} failed on all clients; trying next candidate...", flush=True)
+
+    if info is None or not video_path:
+        ytdlp_error = last_error
+        # Fallback 1: وب‌سرویس GFw YouTube API (در صورت تنظیم GFW_YT_API_KEY)
+        gfw_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
+        if gfw_candidates and _get_gfw_yt_key():
+            print(f"All yt-dlp attempts failed; trying GFw YouTube API on {len(gfw_candidates)} candidate(s)...", flush=True)
+            for g_url in gfw_candidates:
+                try:
+                    return download_via_gfw_youtube(g_url, out_path=out_path)
+                except Exception as g_err:
+                    print(f"[GFw YouTube] Candidate failed ({g_url}): {g_err}", flush=True)
+        # Fallback 2: به Cobalt API در صورت شکست yt-dlp (مثلاً خطای DRM یا not a bot)
+        cobalt_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
+        if cobalt_candidates:
+            print(f"All yt-dlp attempts failed; trying Cobalt API fallback on {len(cobalt_candidates)} candidate(s)...", flush=True)
+            for c_url in cobalt_candidates:
+                try:
+                    return download_via_cobalt(c_url, out_path=out_path)
+                except Exception as c_err:
+                    print(f"[Cobalt] Candidate failed ({c_url}): {c_err}", flush=True)
+        raise ytdlp_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
+
+    vid_id = info.get("id", "music")
+    title = info.get("title") or query_or_url
+    url = info.get("webpage_url") or query_or_url
+    duration = info.get("duration") or 0
+
+    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+    mp3_path = convert_video_to_mp3(video_path, dest_mp3)
+
+    if os.path.exists(video_path) and os.path.abspath(video_path) != os.path.abspath(mp3_path):
+        try:
+            os.remove(video_path)
+        except OSError:
+            pass
+
+    print(f"YT Video -> MP3 OK: {title} ({mp3_path})", flush=True)
+    return {
+        "title": title,
+        "file": mp3_path,
+        "url": url,
+        "duration": duration,
     }
 
-    # روش ۱: جست‌وجوی مستقیم در صفحه نتایج یوتیوب
-    try:
-        search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
-        req = urllib.request.Request(search_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-        m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
-        if m:
-            url = f"https://www.youtube.com/watch?v={m.group(1)}"
-            print(f"[YT Search] Found via YouTube HTML: {url}", flush=True)
-            return url
-    except Exception as e:
-        print(f"[YT Search] YouTube HTML error: {e}", flush=True)
-
-    # روش ۲: fallback به DuckDuckGo HTML
-    try:
-        q_enc = urllib.parse.quote(f"site:youtube.com/watch {query}")
-        ddg_url = f"https://html.duckduckgo.com/html/?q={q_enc}"
-        req = urllib.request.Request(ddg_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-        m = re.search(r"youtube\.com(?:%2F|/)watch(?:%3F|\?)v(?:%3D|=)([A-Za-z0-9_-]{11})", html)
-        if m:
-            url = f"https://www.youtube.com/watch?v={m.group(1)}"
-            print(f"[YT Search] Found via DDG: {url}", flush=True)
-            return url
-    except Exception as e:
-        print(f"[YT Search] DDG error: {e}", flush=True)
-
-    return None
-
-
-def download_audio(query_or_url, out_path=None):
-    """ابتدا نام آهنگ را به لینک یوتیوب تبدیل می‌کند و سپس فقط با GFw YouTube API دانلود می‌کند."""
-    target = (query_or_url or "").strip()
-    if not target:
-        raise RuntimeError("نام آهنگ یا لینک یوتیوب خالی است.")
-
-    if target.startswith(("http://", "https://")):
-        youtube_url = target
-    else:
-        youtube_url = _find_youtube_url(target)
-        if not youtube_url:
-            raise RuntimeError(f"لینک یوتیوب برای «{target}» پیدا نشد.")
-
-    print(f"[GFw YouTube ONLY] Downloading URL: {youtube_url}", flush=True)
-    return download_via_gfw_youtube(youtube_url, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     vol = max(1, min(200, volume)) / 100.0
@@ -743,15 +811,14 @@ def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
         filters.append(f"bass=g={bass_db:.1f}")
     if treble_db > 0:
         filters.append(f"treble=g={treble_db:.1f}")
-    filters.append("alimiter=limit=0.95")
     return ",".join(filters)
 
 
-def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate="128k"):
+def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate="192k"):
     af = build_ffmpeg_filter(volume, speed, bass, treble)
     cmd = ["ffmpeg", "-y"]
     if seek_sec > 0:
         cmd += ["-ss", str(seek_sec)]
-    cmd += ["-i", input_file, "-af", af, "-ab", str(bitrate), "-ar", "48000", "-ac", "2", output_file]
+    cmd += ["-i", input_file, "-af", af, "-ab", str(bitrate), "-ar", "44100", output_file]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
