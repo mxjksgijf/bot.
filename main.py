@@ -494,6 +494,71 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ┊تنظیم تارگت | تارگت من
 ┊لیست ویژه | لیست ادمین"""
 
+
+def gregorian_to_jalali(gy, gm, gd):
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = 355666 + (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) + ((gy2 + 399) // 400) + gd + g_d_m[gm - 1]
+    jy = -1595 + (33 * (days // 12053))
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+        jd = 1 + (days % 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+        jd = 1 + ((days - 186) % 30)
+    return jy, jm, jd
+
+def to_jalali_str(ts):
+    if not ts:
+        return "ثبت نشده"
+    lt = time.localtime(ts)
+    jy, jm, jd = gregorian_to_jalali(lt.tm_year, lt.tm_mon, lt.tm_mday)
+    return f"{jy:04d}/{jm:02d}/{jd:02d}"
+
+def build_subscription_text(chat_guid):
+    info = db.get_group_charge_info(chat_guid) if chat_guid else {"exp": 0, "remaining_sec": 0, "installed_at": None, "last_charge_at": None}
+    rem_sec = info["remaining_sec"]
+    rem_days = int(rem_sec // 86400)
+    if rem_sec > 0 and rem_days == 0:
+        rem_days_str = "کمتر از ۱ روز"
+    else:
+        rem_days_str = f"{rem_days} روز"
+
+    if rem_sec <= 0:
+        status_str = "🔴 منقضی شده"
+    elif rem_sec <= 3 * 86400:
+        status_str = "🟠 نزدیک به انقضا"
+    else:
+        status_str = "🟢 فعال"
+
+    exp_str = to_jalali_str(info["exp"]) if info["exp"] else "ثبت نشده"
+    inst_str = to_jalali_str(info["installed_at"])
+    last_charge_str = to_jalali_str(info["last_charge_at"])
+
+    creator_name = os.getenv("CREATOR_NAME", "مهدی").strip()
+    renew_id = os.getenv("RENEW_ID", "ثبت نشده").strip()
+    channel_id = os.getenv("CHANNEL_ID", "ثبت نشده").strip()
+
+    return (
+        f"💳 وضعیت اشتراک گروه\n\n"
+        f"📊 وضعیت: {status_str}\n"
+        f"📅 روزهای باقی‌مانده: {rem_days_str}\n"
+        f"⏰ انقضا: {exp_str}\n\n"
+        f"🚀 تاریخ نصب: {inst_str}\n"
+        f"🔄 آخرین شارژ: {last_charge_str}\n\n"
+        f"👤 سازنده: {creator_name}\n"
+        f"🔗 تمدید: {renew_id}\n"
+        f"📢 کانال: {channel_id}\n\n"
+        f"🆔 گوید گروه:\n"
+        f"{chat_guid or 'نامشخص'}"
+    )
+
 def fa_to_en_digits(text):
     trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹يك", "0123456789یک")
     return text.translate(trans)
@@ -570,13 +635,8 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             return await reply("🗑 شارژ این گروه حذف شد.")
         return await reply("این گروه شارژ فعالی ندارد.")
 
-    if t == "اعتبار گروه":
-        rem_sec = db.get_group_charge_remaining(chat_guid)
-        if rem_sec <= 0:
-            return await reply("❌ شارژ این گروه تمام شده یا فعال نیست.")
-        days = int(rem_sec // 86400)
-        hours = int((rem_sec % 86400) // 3600)
-        return await reply(f"⏳ اعتبار باقی‌مانده گروه: {days} روز و {hours} ساعت")
+    if t in ["وضعیت اشتراک", "اعتبار گروه", "اشتراک"]:
+        return await reply(build_subscription_text(chat_guid))
 
     # اگر شارژ گروه فعال نباشد، ربات فقط از سازنده دستور قبول می‌کند
     if chat_guid and not db.is_group_charged(chat_guid) and not is_creator(user_guid):
@@ -610,8 +670,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         await reply(f"مقام شما: {role}")
     elif t == "سازنده":
         await reply("ساخته‌شده برای مدیریت موزیک و ویس‌چت روبیکا.")
-    elif t == "اشتراک":
-        await reply("وضعیت اشتراک: فعال")
+
 
     # ---------- پخش و جست‌وجو ----------
     elif (
