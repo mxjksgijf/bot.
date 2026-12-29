@@ -378,40 +378,121 @@ def search_gfw_music(query, max_results=5):
     return []
 
 
+def _extract_spotify_track_url(text):
+    """استخراج اولین لینک استاندارد open.spotify.com/track/... از متن یا HTML."""
+    if not text:
+        return None
+    # حالت مستقیم
+    m = re.search(r"https?://open\.spotify\.com/track/([A-Za-z0-9]{15,30})", text)
+    if m:
+        return f"https://open.spotify.com/track/{m.group(1)}"
+    # حالت URL-encoded
+    m_enc = re.search(r"open\.spotify\.com%2Ftrack%2F([A-Za-z0-9]{15,30})", text, re.I)
+    if m_enc:
+        return f"https://open.spotify.com/track/{m_enc.group(1)}"
+    # حالت نسبی
+    m_rel = re.search(r"""/track/([A-Za-z0-9]{20,24})(?:[?&#"'\s/]|$)""", text)
+    if m_rel:
+        return f"https://open.spotify.com/track/{m_rel.group(1)}"
+    return None
+
+
+def _resolve_via_odesli(media_url):
+    """تبدیل لینک Deezer یا iTunes به لینک دقیق Spotify با سرویس رایگان Odesli/Songlink."""
+    if not media_url or not media_url.startswith(("http://", "https://")):
+        return None
+    try:
+        api_url = (
+            "https://api.song.link/v1-alpha.1/links?url="
+            + urllib.parse.quote(media_url, safe="")
+            + "&userCountry=US"
+        )
+        data = _http_get_json(api_url, timeout=15)
+        sp_info = (data.get("linksByPlatform") or {}).get("spotify") or {}
+        sp_url = (sp_info.get("url") or "").strip()
+        if sp_url and "open.spotify.com/track/" in sp_url:
+            return _extract_spotify_track_url(sp_url) or sp_url
+    except Exception as e:
+        print(f"[GFw Spotify] Odesli lookup failed for {media_url}: {e}", flush=True)
+    return None
+
+
 def _find_spotify_track_url(query):
-    """یافتن لینک مستقیم open.spotify.com/track برای ارسال به /v1/spotify/download."""
+    """یافتن دقیق لینک open.spotify.com/track از روی اسم آهنگ با چند روش پشتیبان."""
+    query = (query or "").strip()
+    if not query:
+        return None
+
+    # روش ۱: تبدیل لینک Deezer یا iTunes به Spotify از طریق Odesli/Songlink (بسیار دقیق)
+    search_queries = [query]
+    for search_fn, label in ((search_deezer_music, "Deezer"), (search_itunes_music, "iTunes")):
+        try:
+            items = search_fn(query, max_results=3)
+            for item in items:
+                item_url = item.get("url") or ""
+                item_title = (item.get("title") or "").strip()
+                if item_title and item_title not in search_queries:
+                    search_queries.append(item_title)
+                if item_url:
+                    sp_url = _resolve_via_odesli(item_url)
+                    if sp_url:
+                        print(f"[GFw Spotify] Found via {label} + Odesli: {sp_url}", flush=True)
+                        return sp_url
+        except Exception as e:
+            print(f"[GFw Spotify] {label} lookup error: {e}", flush=True)
+
+    # روش ۲: جست‌وجوی متن در GFw Music Search API (در صورت تنظیم کلید)
+    if _get_gfw_music_search_key():
+        try:
+            gfw_items = search_gfw_music(query, max_results=5)
+            for item in gfw_items:
+                found = _extract_spotify_track_url(item.get("url") or "")
+                if found:
+                    print(f"[GFw Spotify] Found via GFw Music Search: {found}", flush=True)
+                    return found
+        except Exception as e:
+            print(f"[GFw Spotify] GFw Music Search lookup error: {e}", flush=True)
+
+    # روش ۳: جست‌وجوی HTML در Bing، Yahoo و DuckDuckGo Lite با کوئری اصلی و عنوان دقیق‌تر
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    }
+    for q in search_queries[:2]:
+        q_enc = urllib.parse.quote(f"site:open.spotify.com/track {q}")
+        search_engines = [
+            ("Bing", f"https://www.bing.com/search?q={q_enc}"),
+            ("Yahoo", f"https://search.yahoo.com/search?p={q_enc}"),
+            ("DDG Lite", f"https://lite.duckduckgo.com/lite/?q={q_enc}"),
+        ]
+        for eng_name, url in search_engines:
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    html = resp.read().decode("utf-8", errors="ignore")
+                found = _extract_spotify_track_url(html)
+                if found:
+                    print(f"[GFw Spotify] Found via {eng_name} ({q}): {found}", flush=True)
+                    return found
+            except Exception as e:
+                print(f"[GFw Spotify] {eng_name} search error: {e}", flush=True)
+
+    # روش ۴: جست‌وجوی مستقیم در open.spotify.com/search به عنوان آخرین تلاش
     try:
         search_url = "https://open.spotify.com/search/" + urllib.parse.quote(query)
-        req = urllib.request.Request(
-            search_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
+        req = urllib.request.Request(search_url, headers=headers)
         with urllib.request.urlopen(req, timeout=12) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
-        m_track = re.search(r"https?://open\.spotify\.com/track/[A-Za-z0-9]+", html)
-        if m_track:
-            return m_track.group(0)
-        m_rel = re.search(r"/track/([A-Za-z0-9]{15,30})", html)
-        if m_rel:
-            return f"https://open.spotify.com/track/{m_rel.group(1)}"
+        found = _extract_spotify_track_url(html)
+        if found:
+            print(f"[GFw Spotify] Found via open.spotify.com: {found}", flush=True)
+            return found
     except Exception as e:
         print(f"[GFw Spotify] open.spotify.com search error: {e}", flush=True)
-
-    try:
-        ddg_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(f"site:open.spotify.com/track {query}")
-        req = urllib.request.Request(ddg_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-        m_url = re.search(r"open\.spotify\.com%2Ftrack%2F([A-Za-z0-9]+)", html)
-        if not m_url:
-            m_url = re.search(r"open\.spotify\.com/track/([A-Za-z0-9]+)", html)
-        if m_url:
-            return f"https://open.spotify.com/track/{m_url.group(1)}"
-    except Exception as e:
-        print(f"[GFw Spotify] DDG search error: {e}", flush=True)
 
     return None
 
@@ -612,15 +693,15 @@ def download_audio(query_or_url, out_path=None):
     fmt_audio = "bestaudio/best/best*"
     fmt_any = "bestaudio/best/bv*+ba/b/best*/worst"
     attempts = [
+        (False, None, fmt_any),
+        (True, None, fmt_any),
+        (False, ["ios", "android", "tv"], fmt_any),
         (True, ["tv"], fmt_any),
         (True, ["ios", "android"], fmt_any),
         (True, ["android", "tv"], fmt_any),
         (True, ["mweb", "tv"], fmt_any),
         (True, ["tv", "web_safari", "web", "mweb", "android"], fmt_any),
         (True, ["web", "web_safari"], fmt_audio),
-        (False, ["ios", "android", "tv"], fmt_any),
-        (True, None, fmt_any),
-        (False, None, fmt_any),
     ]
 
     info = None
