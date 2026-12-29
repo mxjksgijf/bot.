@@ -199,67 +199,21 @@ def search_musicbrainz_music(query, max_results=5):
     return results
 
 
-def search_parssource_music(query, max_results=5):
-    """جست‌وجوی آهنگ با وب‌سرویس رایگان apis.parssource.ir/smusic/ (بدون نیاز به API Key)."""
-    q = (query or "").strip()
-    if not q:
-        return []
-    results = []
-    try:
-        base = PARSSOURCE_MUSIC_BASE
-        sep = "&" if "?" in base else "?"
-        api_url = f"{base}{sep}q={urllib.parse.quote(q)}"
-        data = _http_get_json(api_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=15)
-
-        items = []
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            for k in ("results", "data", "items", "songs", "tracks", "result", "music", "musics"):
-                v = data.get(k)
-                if isinstance(v, list) and v:
-                    items = v
-                    break
-                elif isinstance(v, dict):
-                    for kk in ("results", "items", "songs", "tracks", "musics"):
-                        if isinstance(v.get(kk), list) and v.get(kk):
-                            items = v[kk]
-                            break
-                    if not items:
-                        items = [v]
-                    break
-            if not items:
-                items = [data]
-
-        for item in items[:max_results]:
-            if not isinstance(item, dict):
-                continue
-            dl_url, title, duration = _extract_parssource_track(item, fallback_title=q)
-            if dl_url:
-                results.append({
-                    "id": len(results) + 1,
-                    "title": str(title or q),
-                    "url": dl_url,
-                    "duration": int(duration or 0),
-                    "source": "ParsSource",
-                    "preview": dl_url if str(dl_url).lower().endswith(".mp3") else "",
-                })
-    except Exception as e:
-        print(f"ParsSource Search Error: {e}", flush=True)
-    return results
-
-
 def google_search_music(query, max_results=5):
     """دستور سرچ:
-    1) جست‌وجو با ParsSource API (apis.parssource.ir/smusic/)
+    1) جست‌وجو با GFw Music Search API (منبع اصلی)
     2) Fallback به Deezer API
     3) Fallback به iTunes Search API
     4) Fallback به MusicBrainz API
     """
-    results = search_parssource_music(query, max_results=max_results)
-    if results:
-        print(f"Search OK via ParsSource: {len(results)} results", flush=True)
-        return results
+    if _get_gfw_music_search_key():
+        try:
+            results = search_gfw_music(query, max_results=max_results)
+            if results:
+                print(f"Search OK via GFw Music Search: {len(results)} results", flush=True)
+                return results
+        except Exception as e:
+            print(f"GFw Music Search Error: {e}", flush=True)
 
     results = search_deezer_music(query, max_results=max_results)
     if results:
@@ -399,24 +353,30 @@ def search_gfw_music(query, max_results=5):
     last_err = None
     for ep in endpoints:
         try:
-            print(f"[GFw Music Search] Trying {ep}...", flush=True)
+            print(f"[GFw Music Search] Trying {_mask_secret_url(ep)}...", flush=True)
             data = _http_get_json(ep, headers=headers, timeout=20)
             items = []
             if isinstance(data, list):
                 items = data
             elif isinstance(data, dict):
-                for k in ("results", "data", "items", "tracks", "songs", "result"):
-                    v = data.get(k)
-                    if isinstance(v, list):
-                        items = v
-                        break
-                    elif isinstance(v, dict):
-                        for kk in ("results", "items", "tracks", "songs"):
-                            if isinstance(v.get(kk), list):
-                                items = v[kk]
-                                break
-                        if items:
+                if isinstance(data.get("track"), dict):
+                    items = [data["track"]]
+                else:
+                    for k in ("results", "data", "items", "tracks", "songs", "result"):
+                        v = data.get(k)
+                        if isinstance(v, list):
+                            items = v
                             break
+                        elif isinstance(v, dict):
+                            if isinstance(v.get("track"), dict):
+                                items = [v["track"]]
+                                break
+                            for kk in ("results", "items", "tracks", "songs"):
+                                if isinstance(v.get(kk), list):
+                                    items = v[kk]
+                                    break
+                            if items:
+                                break
 
             results = []
             for item in items[:max_results]:
@@ -450,7 +410,7 @@ def search_gfw_music(query, max_results=5):
                 return results
         except Exception as e:
             last_err = e
-            print(f"[GFw Music Search] Failed on {ep}: {e}", flush=True)
+            print(f"[GFw Music Search] Failed on {_mask_secret_url(ep)}: {e}", flush=True)
 
     if last_err:
         raise last_err
@@ -799,156 +759,6 @@ def download_via_pytubefix(query_or_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق pytubefix ناموفق بود.")
 
 
-PARSSOURCE_MUSIC_BASE = os.getenv("PARSSOURCE_MUSIC_BASE", "https://apis.parssource.ir/smusic/").strip()
-
-
-def _extract_parssource_track(data, fallback_title=""):
-    """استخراج بهترین لینک دانلود MP3 (اولویت با ۱۲۸، سپس ۳۲۰) از ساختارهای مختلف JSON در apis.parssource.ir."""
-    def _pick_url_from_dict(d):
-        if not isinstance(d, dict):
-            return None
-        # اولویت با کلیدهای کیفیت 128
-        for k in ("128", "mp3_128", "link_128", "url_128", "dl_128", "quality_128", "audio_128"):
-            v = d.get(k)
-            if isinstance(v, str) and v.startswith(("http://", "https://")):
-                return v
-        # اولویت بعدی: کیفیت 320
-        for k in ("320", "mp3_320", "link_320", "url_320", "dl_320", "quality_320", "audio_320"):
-            v = d.get(k)
-            if isinstance(v, str) and v.startswith(("http://", "https://")):
-                return v
-        # کلیدهای مستقیم دانلود
-        for k in ("download_url", "mp3_url", "audio_url", "dl", "download", "mp3", "url", "link", "file", "src"):
-            v = d.get(k)
-            if isinstance(v, str) and v.startswith(("http://", "https://")):
-                low = v.lower()
-                if any(ext in low for ext in (".mp3", ".m4a", ".ogg", ".wav", "download", "audio")) or k in ("download_url", "mp3_url", "audio_url", "dl", "mp3"):
-                    return v
-        # جست‌وجو داخل دیکشنری‌های تو در تو (مثل links, downloads, qualities)
-        for k in ("links", "downloads", "qualities", "download_links", "files", "audio"):
-            v = d.get(k)
-            if isinstance(v, dict):
-                found = _pick_url_from_dict(v)
-                if found:
-                    return found
-            elif isinstance(v, list):
-                # سعی برای پیدا کردن 128 سپس 320 سپس اولین لینک
-                for pref in ("128", "320", ""):
-                    for item in v:
-                        if isinstance(item, dict):
-                            q = str(item.get("quality") or item.get("bitrate") or item.get("label") or "")
-                            u = item.get("url") or item.get("link") or item.get("download_url")
-                            if isinstance(u, str) and u.startswith(("http://", "https://")):
-                                if not pref or pref in q or pref in u:
-                                    return u
-                        elif isinstance(item, str) and item.startswith(("http://", "https://")) and (not pref or pref in item):
-                            return item
-        return None
-
-    def _get_title(d):
-        if not isinstance(d, dict):
-            return fallback_title
-        t = (d.get("title") or d.get("name") or d.get("song") or d.get("track") or "").strip()
-        a = d.get("artist") or d.get("singer") or ""
-        if isinstance(a, dict):
-            a = (a.get("name") or "").strip()
-        else:
-            a = str(a).strip()
-        if a and t and a.lower() not in t.lower():
-            return f"{a} - {t}"
-        return t or fallback_title
-
-    candidates = []
-    if isinstance(data, list):
-        candidates = data
-    elif isinstance(data, dict):
-        for k in ("results", "data", "items", "songs", "tracks", "result", "music", "musics"):
-            v = data.get(k)
-            if isinstance(v, list) and v:
-                candidates = v
-                break
-            elif isinstance(v, dict):
-                candidates.append(v)
-                for kk in ("results", "items", "songs", "tracks", "musics"):
-                    if isinstance(v.get(kk), list) and v.get(kk):
-                        candidates = v[kk]
-                        break
-        if not candidates:
-            candidates = [data]
-
-    for item in candidates:
-        dl_url = _pick_url_from_dict(item)
-        if dl_url:
-            dur = 0
-            if isinstance(item, dict):
-                try:
-                    dur = int(item.get("duration") or 0)
-                except (ValueError, TypeError):
-                    dur = 0
-            return dl_url, _get_title(item), dur
-
-    # آخرین تلاش: جست‌وجوی بازگشتی برای اولین لینک mp3
-    def _find_any_mp3(obj):
-        if isinstance(obj, str) and obj.startswith(("http://", "https://")) and ".mp3" in obj.lower():
-            return obj
-        if isinstance(obj, dict):
-            for v in obj.values():
-                f = _find_any_mp3(v)
-                if f:
-                    return f
-        if isinstance(obj, list):
-            for v in obj:
-                f = _find_any_mp3(v)
-                if f:
-                    return f
-        return None
-
-    return _find_any_mp3(data), fallback_title, 0
-
-
-def download_via_parssource(query, out_path=None):
-    """دانلود مستقیم MP3 از وب‌سرویس رایگان apis.parssource.ir/smusic/ (بدون محدودیت ربات یوتیوب)."""
-    q = (query or "").strip()
-    if not q:
-        raise RuntimeError("نام آهنگ برای جست‌وجو در ParsSource خالی است.")
-
-    base = PARSSOURCE_MUSIC_BASE
-    sep = "&" if "?" in base else "?"
-    api_url = f"{base}{sep}q={urllib.parse.quote(q)}"
-
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "application/json",
-    }
-
-    print(f"[ParsSource] Calling {api_url}", flush=True)
-    data = _http_get_json(api_url, headers=headers, timeout=25)
-    dl_url, title, duration = _extract_parssource_track(data, fallback_title=q)
-    if not dl_url:
-        raise RuntimeError(f"ParsSource پاسخ بدون لینک دانلود MP3 داد: {str(data)[:220]}")
-
-    safe_id = abs(hash(dl_url)) % 10000000
-    raw_file = os.path.join("downloads", f"ps_{safe_id}.mp3")
-    dest_mp3 = out_path or os.path.join("downloads", f"ps_{safe_id}_ready.mp3")
-
-    if _download_binary(dl_url, raw_file, headers={"User-Agent": "Mozilla/5.0"}, timeout=90):
-        mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
-        if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
-            try:
-                os.remove(raw_file)
-            except OSError:
-                pass
-        print(f"[ParsSource OK] {title} -> {mp3_path}", flush=True)
-        return {
-            "title": str(title),
-            "file": mp3_path,
-            "url": dl_url,
-            "duration": duration,
-        }
-
-    raise RuntimeError("دانلود فایل صوتی از لینک دریافتی ParsSource ناموفق بود.")
-
-
 def _quick_find_youtube_url(query):
     """پیدا کردن سریع اولین لینک یوتیوب از روی نام آهنگ بدون yt-dlp."""
     headers = {
@@ -972,14 +782,58 @@ def _quick_find_youtube_url(query):
     return None
 
 
+def download_via_gfw_music(query_or_url, out_path=None):
+    """دانلود مستقیم MP3 از وب‌سرویس GFw Music Search API (یا لینک مستقیم download_url آن)."""
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک خالی است.")
+
+    title = target
+    duration = 0
+    if target.startswith(("http://", "https://")) and "api.gfwdev.ir/music/download/" in target.lower():
+        dl_url = target
+    else:
+        results = search_gfw_music(target, max_results=1)
+        if not results:
+            raise RuntimeError(f"نتیجه‌ای در GFw Music Search برای «{target}» پیدا نشد.")
+        first = results[0]
+        dl_url = first.get("url") or ""
+        title = first.get("title") or target
+        duration = int(first.get("duration") or 0)
+        if not dl_url:
+            raise RuntimeError("لینک دانلود در پاسخ GFw Music Search یافت نشد.")
+
+    safe_id = abs(hash(dl_url)) % 10000000
+    raw_file = os.path.join("downloads", f"gfw_m_{safe_id}.mp3")
+    dest_mp3 = out_path or os.path.join("downloads", f"gfw_m_{safe_id}_ready.mp3")
+
+    print(f"[GFw Music] Downloading: {_mask_secret_url(dl_url)}", flush=True)
+    if _download_binary(dl_url, raw_file, headers={"User-Agent": "Mozilla/5.0"}, timeout=90):
+        mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+        if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
+            try:
+                os.remove(raw_file)
+            except OSError:
+                pass
+        print(f"[GFw Music OK] {title} -> {mp3_path}", flush=True)
+        return {
+            "title": str(title),
+            "file": mp3_path,
+            "url": dl_url,
+            "duration": duration,
+        }
+
+    raise RuntimeError("دانلود فایل MP3 از لینک GFw Music ناموفق بود.")
+
+
 def download_audio(query_or_url, out_path=None):
-    """دانلود و پخش فقط از وب‌سرویس ParsSource (اولین نتیجه)."""
+    """دانلود و پخش فقط از GFw Music Search و لینک مستقیم download_url آن."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ خالی است.")
 
-    print(f"[ParsSource ONLY] Searching and downloading first result for: {target}", flush=True)
-    return download_via_parssource(target, out_path=out_path)
+    print(f"[GFw Music ONLY] Searching and downloading first result for: {target}", flush=True)
+    return download_via_gfw_music(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     vol = max(1, min(200, volume)) / 100.0
