@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import urllib.parse
+import urllib.error
 import urllib.request
 import yt_dlp
 
@@ -227,7 +228,7 @@ def google_search_music(query, max_results=5):
 
 # ---------------- GFw API (Spotify & YouTube) ----------------
 GFW_SPOTIFY_BASE = os.getenv("GFW_SPOTIFY_BASE", "https://api.gfwdev.ir/v1/spotify").strip().rstrip("/")
-GFW_YT_BASE = os.getenv("GFW_YT_BASE", "http://api.gfwdev.ir").strip().rstrip("/")
+GFW_YT_BASE = os.getenv("GFW_YT_BASE", "https://api.gfwdev.ir").strip().rstrip("/")
 
 
 def _get_gfw_spotify_key():
@@ -251,8 +252,22 @@ def _http_get_json(url, headers=None, timeout=25):
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            raw = resp.read().decode("utf-8", errors="ignore")
+            print(f"[HTTP {status}] {url}\n[RAW RESPONSE] {raw[:500]}", flush=True)
+            if not raw.strip():
+                raise RuntimeError(f"Empty response body (HTTP {status}) from {url}")
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        print(f"[HTTP ERROR {e.code}] {url}\n[RAW ERROR] {err_body[:500]}", flush=True)
+        raise RuntimeError(f"HTTP {e.code}: {err_body[:200] or e.reason}")
 
 
 def _download_binary(url, dest_path, headers=None, timeout=90):
@@ -525,7 +540,7 @@ def download_via_gfw_spotify(query_or_url, out_path=None):
 
 
 def download_via_gfw_youtube(youtube_url, out_path=None):
-    """دانلود صوتی از یوتیوب با وب‌سرویس GFw YouTube API."""
+    """دانلود صوتی از یوتیوب با وب‌سرویس GFw YouTube API (همراه با تست https و api_key و چاپ پاسخ خام)."""
     api_key = _get_gfw_yt_key()
     if not api_key:
         raise RuntimeError("متغیر محیطی GFW_YT_API_KEY در Railway تنظیم نشده است.")
@@ -536,11 +551,17 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     }
     u_enc = urllib.parse.quote(youtube_url, safe="")
     k_enc = urllib.parse.quote(api_key, safe="")
+
+    base_https = GFW_YT_BASE.replace("http://", "https://", 1) if GFW_YT_BASE.startswith("http://") else GFW_YT_BASE
     endpoints = [
-        f"{GFW_YT_BASE}/v1/youtube/download?url={u_enc}&type=audio&key={k_enc}",
-        f"{GFW_YT_BASE}/v1/youtube?url={u_enc}&type=audio&key={k_enc}",
-        f"{GFW_YT_BASE}/youtube?url={u_enc}&format=mp3&key={k_enc}",
-        f"{GFW_YT_BASE}/download?url={u_enc}&format=mp3&key={k_enc}",
+        f"{base_https}/v1/youtube/download?url={u_enc}&api_key={k_enc}",
+        f"{base_https}/v1/youtube/download?url={u_enc}&type=audio&api_key={k_enc}",
+        f"{base_https}/v1/youtube/download?url={u_enc}&type=audio&key={k_enc}",
+        f"{base_https}/v1/youtube?url={u_enc}&type=audio&api_key={k_enc}",
+        f"{base_https}/v1/youtube?url={u_enc}&type=audio&key={k_enc}",
+        f"{base_https}/youtube?url={u_enc}&format=mp3&api_key={k_enc}",
+        f"{base_https}/youtube?url={u_enc}&format=mp3&key={k_enc}",
+        f"{base_https}/download?url={u_enc}&format=mp3&api_key={k_enc}",
     ]
 
     last_err = None
@@ -576,7 +597,6 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
             print(f"[GFw YouTube] Failed on {ep}: {e}", flush=True)
 
     raise last_err or RuntimeError("دانلود از وب‌سرویس GFw YouTube ناموفق بود.")
-
 
 def download_via_cobalt(youtube_url, out_path=None):
     """Fallback دانلود صوتی از یوتیوب با Cobalt API."""
