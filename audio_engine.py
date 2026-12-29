@@ -222,6 +222,278 @@ def google_search_music(query, max_results=5):
 
 
 
+
+# ---------------- GFw API (Spotify & YouTube) ----------------
+GFW_SPOTIFY_BASE = os.getenv("GFW_SPOTIFY_BASE", "https://api.gfwdev.ir/v1/spotify").strip().rstrip("/")
+GFW_YT_BASE = os.getenv("GFW_YT_BASE", "http://api.gfwdev.ir").strip().rstrip("/")
+
+
+def _get_gfw_spotify_key():
+    return (
+        os.getenv("GFW_SPOTIFY_API_KEY")
+        or os.getenv("GFW_API_KEY")
+        or ""
+    ).strip()
+
+
+def _get_gfw_yt_key():
+    return (
+        os.getenv("GFW_YT_API_KEY")
+        or os.getenv("GFW_API_KEY")
+        or ""
+    ).strip()
+
+
+def _http_get_json(url, headers=None, timeout=25):
+    req_headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _download_binary(url, dest_path, headers=None, timeout=90):
+    req_headers = {"User-Agent": "Mozilla/5.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out_f:
+        out_f.write(resp.read())
+    return os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024
+
+
+def _extract_media_url(obj):
+    """استخراج خودکار لینک دانلود صوتی از ساختارهای رایج JSON."""
+    if isinstance(obj, str) and obj.startswith(("http://", "https://")):
+        return obj
+    if isinstance(obj, dict):
+        for k in ("download_url", "audio_url", "mp3_url", "stream_url", "url", "link", "file", "download"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                return val
+        for k in ("data", "result", "track", "audio", "item"):
+            val = obj.get(k)
+            if isinstance(val, (dict, list)):
+                found = _extract_media_url(val)
+                if found:
+                    return found
+    if isinstance(obj, list):
+        for item in obj:
+            found = _extract_media_url(item)
+            if found:
+                return found
+    return None
+
+
+
+GFW_MUSIC_SEARCH_BASE = os.getenv("GFW_MUSIC_SEARCH_BASE", "https://api.gfwdev.ir/music/search").strip().rstrip("/")
+
+
+def _get_gfw_music_search_key():
+    return (
+        os.getenv("GFW_MUSIC_SEARCH_API_KEY")
+        or os.getenv("GFW_API_KEY")
+        or ""
+    ).strip()
+
+
+def search_gfw_music(query, max_results=5):
+    """جست‌وجوی آهنگ با وب‌سرویس GFw Music Search API."""
+    api_key = _get_gfw_music_search_key()
+    if not api_key:
+        raise RuntimeError("متغیر محیطی GFW_MUSIC_SEARCH_API_KEY در Railway تنظیم نشده است.")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "X-API-Key": api_key,
+    }
+    q_enc = urllib.parse.quote(query, safe="")
+    k_enc = urllib.parse.quote(api_key, safe="")
+    endpoints = [
+        f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}&key={k_enc}",
+        f"{GFW_MUSIC_SEARCH_BASE}?query={q_enc}&key={k_enc}",
+        f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}&apikey={k_enc}",
+        f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}",
+    ]
+
+    last_err = None
+    for ep in endpoints:
+        try:
+            print(f"[GFw Music Search] Trying {ep}...", flush=True)
+            data = _http_get_json(ep, headers=headers, timeout=20)
+            items = []
+            if isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                for k in ("results", "data", "items", "tracks", "songs", "result"):
+                    v = data.get(k)
+                    if isinstance(v, list):
+                        items = v
+                        break
+                    elif isinstance(v, dict):
+                        for kk in ("results", "items", "tracks", "songs"):
+                            if isinstance(v.get(kk), list):
+                                items = v[kk]
+                                break
+                        if items:
+                            break
+
+            results = []
+            for item in items[:max_results]:
+                if not isinstance(item, dict):
+                    continue
+                title = (item.get("title") or item.get("name") or item.get("track") or "").strip()
+                artist = (item.get("artist") or item.get("singer") or "").strip()
+                if isinstance(artist, dict):
+                    artist = (artist.get("name") or "").strip()
+                full_title = f"{artist} - {title}".strip(" -") if artist else (title or query)
+                link = (
+                    item.get("url")
+                    or item.get("download_url")
+                    or item.get("audio_url")
+                    or item.get("mp3_url")
+                    or item.get("link")
+                    or ""
+                )
+                duration = int(item.get("duration") or 0)
+                if full_title and link:
+                    results.append({
+                        "id": len(results) + 1,
+                        "title": full_title,
+                        "url": link,
+                        "duration": duration,
+                        "source": "GFw Search",
+                        "preview": link if str(link).lower().endswith(".mp3") else "",
+                    })
+            if results:
+                print(f"[GFw Music Search] OK: {len(results)} results", flush=True)
+                return results
+        except Exception as e:
+            last_err = e
+            print(f"[GFw Music Search] Failed on {ep}: {e}", flush=True)
+
+    if last_err:
+        raise last_err
+    return []
+
+
+def download_via_gfw_spotify(query_or_url, out_path=None):
+    """جست‌وجو و دانلود MP3 از وب‌سرویس GFw Spotify API."""
+    api_key = _get_gfw_spotify_key()
+    if not api_key:
+        raise RuntimeError("متغیر محیطی GFW_SPOTIFY_API_KEY در Railway تنظیم نشده است.")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "X-API-Key": api_key,
+    }
+    q_enc = urllib.parse.quote(query_or_url, safe="")
+    k_enc = urllib.parse.quote(api_key, safe="")
+    is_url = query_or_url.startswith(("http://", "https://"))
+
+    if is_url:
+        endpoints = [
+            f"{GFW_SPOTIFY_BASE}/download?url={q_enc}&key={k_enc}",
+            f"{GFW_SPOTIFY_BASE}?url={q_enc}&key={k_enc}",
+            f"{GFW_SPOTIFY_BASE}/track?url={q_enc}&key={k_enc}",
+        ]
+    else:
+        endpoints = [
+            f"{GFW_SPOTIFY_BASE}/search?q={q_enc}&key={k_enc}",
+            f"{GFW_SPOTIFY_BASE}/download?q={q_enc}&key={k_enc}",
+            f"{GFW_SPOTIFY_BASE}?q={q_enc}&key={k_enc}",
+        ]
+
+    last_err = None
+    for ep in endpoints:
+        try:
+            print(f"[GFw Spotify] Trying {ep}...", flush=True)
+            data = _http_get_json(ep, headers=headers, timeout=30)
+            dl_url = _extract_media_url(data)
+            if not dl_url:
+                last_err = RuntimeError(f"GFw Spotify no media URL: {str(data)[:200]}")
+                continue
+
+            # نام فایل و عنوان
+            title = query_or_url
+            duration = 0
+            if isinstance(data, dict):
+                d_obj = data.get("data") if isinstance(data.get("data"), dict) else data
+                title = (d_obj.get("title") or d_obj.get("name") or title)
+                duration = int(d_obj.get("duration") or 0)
+
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(int(os.path.getmtime("."))) ) or "sp"
+            dest_mp3 = out_path or os.path.join("downloads", f"gfw_sp_{abs(hash(query_or_url)) % 1000000}.mp3")
+            if _download_binary(dl_url, dest_mp3, headers=headers):
+                print(f"[GFw Spotify] Download OK: {dest_mp3}", flush=True)
+                return {
+                    "title": str(title),
+                    "file": dest_mp3,
+                    "url": query_or_url if is_url else dl_url,
+                    "duration": duration,
+                }
+        except Exception as e:
+            last_err = e
+            print(f"[GFw Spotify] Failed on {ep}: {e}", flush=True)
+
+    raise last_err or RuntimeError("دانلود از وب‌سرویس GFw Spotify ناموفق بود.")
+
+
+def download_via_gfw_youtube(youtube_url, out_path=None):
+    """دانلود صوتی از یوتیوب با وب‌سرویس GFw YouTube API."""
+    api_key = _get_gfw_yt_key()
+    if not api_key:
+        raise RuntimeError("متغیر محیطی GFW_YT_API_KEY در Railway تنظیم نشده است.")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "X-API-Key": api_key,
+    }
+    u_enc = urllib.parse.quote(youtube_url, safe="")
+    k_enc = urllib.parse.quote(api_key, safe="")
+    endpoints = [
+        f"{GFW_YT_BASE}/v1/youtube/download?url={u_enc}&type=audio&key={k_enc}",
+        f"{GFW_YT_BASE}/v1/youtube?url={u_enc}&type=audio&key={k_enc}",
+        f"{GFW_YT_BASE}/youtube?url={u_enc}&format=mp3&key={k_enc}",
+        f"{GFW_YT_BASE}/download?url={u_enc}&format=mp3&key={k_enc}",
+    ]
+
+    last_err = None
+    for ep in endpoints:
+        try:
+            print(f"[GFw YouTube] Trying {ep}...", flush=True)
+            data = _http_get_json(ep, headers=headers, timeout=30)
+            dl_url = _extract_media_url(data)
+            if not dl_url:
+                last_err = RuntimeError(f"GFw YouTube no media URL: {str(data)[:200]}")
+                continue
+
+            vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
+            vid_id = vid_id_match.group(1) if vid_id_match else f"gfw_yt_{abs(hash(youtube_url)) % 1000000}"
+            title = vid_id
+            duration = 0
+            if isinstance(data, dict):
+                d_obj = data.get("data") if isinstance(data.get("data"), dict) else data
+                title = (d_obj.get("title") or title)
+                duration = int(d_obj.get("duration") or 0)
+
+            dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+            if _download_binary(dl_url, dest_mp3, headers=headers):
+                print(f"[GFw YouTube] Download OK: {dest_mp3}", flush=True)
+                return {
+                    "title": str(title),
+                    "file": dest_mp3,
+                    "url": youtube_url,
+                    "duration": duration,
+                }
+        except Exception as e:
+            last_err = e
+            print(f"[GFw YouTube] Failed on {ep}: {e}", flush=True)
+
+    raise last_err or RuntimeError("دانلود از وب‌سرویس GFw YouTube ناموفق بود.")
+
+
 def download_via_cobalt(youtube_url, out_path=None):
     """Fallback دانلود صوتی از یوتیوب با Cobalt API (بدون نیاز به کوکی یا اکانت تلگرام).
     از متغیر محیطی COBALT_API_URL (در صورت تنظیم) استفاده می‌کند؛ در غیر این صورت
@@ -384,7 +656,16 @@ def download_audio(query_or_url, out_path=None):
 
     if info is None or not video_path:
         ytdlp_error = last_error
-        # Fallback به Cobalt API در صورت شکست yt-dlp (مثلاً خطای DRM یا not a bot)
+        # Fallback 1: وب‌سرویس GFw YouTube API (در صورت تنظیم GFW_YT_API_KEY)
+        gfw_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
+        if gfw_candidates and _get_gfw_yt_key():
+            print(f"All yt-dlp attempts failed; trying GFw YouTube API on {len(gfw_candidates)} candidate(s)...", flush=True)
+            for g_url in gfw_candidates:
+                try:
+                    return download_via_gfw_youtube(g_url, out_path=out_path)
+                except Exception as g_err:
+                    print(f"[GFw YouTube] Candidate failed ({g_url}): {g_err}", flush=True)
+        # Fallback 2: به Cobalt API در صورت شکست yt-dlp (مثلاً خطای DRM یا not a bot)
         cobalt_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
         if cobalt_candidates:
             print(f"All yt-dlp attempts failed; trying Cobalt API fallback on {len(cobalt_candidates)} candidate(s)...", flush=True)
