@@ -7,10 +7,12 @@ from pathlib import Path
 from database import Database
 from audio_engine import (
     google_search_music,
+    search_gfw_music,
     search_deezer_music,
     search_itunes_music,
     search_musicbrainz_music,
     download_audio,
+    download_via_gfw_spotify,
     apply_audio_effects,
 )
 
@@ -621,8 +623,16 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             await reply(f"❌ خطا در پخش نتیجه جست‌وجو ({src_label}): {e}")
 
     elif t.startswith("سرچ موزیک ") or t.startswith("سرچ ") or t.startswith("خواننده "):
-        query = re.sub(r"^(سرچ موزیک|سرچ|خواننده)\s+", "", t)
-        results = await asyncio.to_thread(google_search_music, query)
+        query = re.sub(r"^(سرچ موزیک|سرچ|خواننده)\s+", "", t).strip()
+        results = []
+        # اولویت ۱: جست‌وجو با وب‌سرویس GFw Music Search (در صورت تنظیم GFW_MUSIC_SEARCH_API_KEY)
+        try:
+            results = await asyncio.to_thread(search_gfw_music, query)
+        except Exception as gfw_s_err:
+            print(f"[GFw Music Search fallback] {gfw_s_err}", flush=True)
+        # اولویت ۲: fallback به Deezer / iTunes / MusicBrainz
+        if not results:
+            results = await asyncio.to_thread(google_search_music, query)
         if not results:
             return await reply("❌ نتیجه‌ای پیدا نشد.")
         player.last_search[user_guid] = results
@@ -738,19 +748,46 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در پخش با ریپلای: {e}")
 
-    elif t.startswith("پخش از اسپاتیفای ") or t.startswith("پخش از استیفایی ") or t.startswith("اسپاتیفای "):
-        query = re.sub(r"^(پخش از اسپاتیفای|پخش از استیفایی|اسپاتیفای)\s+", "", t).strip()
+    elif (
+        t.startswith("پخش از اسپاتیفای ")
+        or t.startswith("پخش از استیفایی ")
+        or t.startswith("پخش استفایی ")
+        or t.startswith("پخش استیفایی ")
+        or t.startswith("اسپاتیفای ")
+        or t.startswith("استفایی ")
+    ):
+        query = re.sub(
+            r"^(پخش از اسپاتیفای|پخش از استیفایی|پخش استفایی|پخش استیفایی|اسپاتیفای|استفایی)\s+",
+            "",
+            t,
+        ).strip()
         if not query:
             await reply("❌ نام آهنگ را بعد از دستور بنویسید.")
             return
-        await reply(f"🔎 در حال جست‌وجو در اسپاتیفای: {query} ...")
+        await reply(f"🔎 در حال جست‌وجو و دانلود از اسپاتیفای: {query} ...")
         try:
+            # اولویت ۱: استفاده مستقیم از وب‌سرویس GFw Spotify API
+            try:
+                track = await asyncio.to_thread(download_via_gfw_spotify, query)
+                player.current = track
+                await play_track_file(
+                    client,
+                    chat_guid,
+                    reply,
+                    track.get("file"),
+                    track.get("title") or query,
+                    track.get("duration") or 0,
+                    source="Spotify (GFw)",
+                )
+                return
+            except Exception as gfw_err:
+                print(f"[GFw Spotify fallback to yt-dlp] {gfw_err}", flush=True)
+
+            # اولویت ۲ (در صورت خطای وب‌سرویس): روش قبلی
             sp_title, sp_url = await asyncio.to_thread(search_spotify_track, query)
             search_term = sp_title or query
             if sp_title:
                 await reply(f"🎵 پیدا شد در اسپاتیفای: {sp_title}\n⏳ در حال دانلود و پخش ...")
-            else:
-                await reply(f"ℹ️ مستقیم در اسپاتیفای پیدا نشد، در حال جست‌وجوی «{query}» ...")
             track = await asyncio.to_thread(download_audio, search_term)
             player.current = track
             await play_track_file(
@@ -1114,13 +1151,28 @@ if __name__ == "__main__":
                                             return await client.send_message(cg, content, reply_to_message_id=reply_to)
                                         return _reply
                                     reply_fn = await make_reply(chat_guid, mid)
-                                    await handle_command(
-                                        reply=reply_fn,
-                                        text=text,
-                                        user_guid=author,
-                                        replied_msg=msg.get("reply_to_message_id"),
-                                        chat_guid=chat_guid,
-                                        client=client
+
+                                    async def _run_cmd(rf, txt, auth, rmid, cg):
+                                        try:
+                                            await handle_command(
+                                                reply=rf,
+                                                text=txt,
+                                                user_guid=auth,
+                                                replied_msg=rmid,
+                                                chat_guid=cg,
+                                                client=client,
+                                            )
+                                        except Exception as cmd_err:
+                                            print(f"⚠️ خطا در اجرای دستور ({txt}): {cmd_err}", flush=True)
+
+                                    asyncio.create_task(
+                                        _run_cmd(
+                                            reply_fn,
+                                            text,
+                                            author,
+                                            msg.get("reply_to_message_id"),
+                                            chat_guid,
+                                        )
                                     )
                     except Exception as chat_err:
                         print(f"⚠️ خطا در خواندن پیام‌های {chat_guid}: {chat_err}", flush=True)
