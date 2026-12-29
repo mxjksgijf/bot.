@@ -208,6 +208,76 @@ def google_search_music(query, max_results=5):
     return []
 
 
+
+def download_via_cobalt(youtube_url, out_path=None):
+    """Fallback دانلود صوتی از یوتیوب با Cobalt API (بدون نیاز به کوکی یا اکانت تلگرام).
+    از متغیر محیطی COBALT_API_URL (در صورت تنظیم) استفاده می‌کند؛ در غیر این صورت
+    چند سرور عمومی شناخته‌شده Cobalt را به ترتیب امتحان می‌کند.
+    """
+    env_url = os.getenv("COBALT_API_URL", "").strip().rstrip("/")
+    instances = []
+    if env_url:
+        instances.append(env_url)
+    # سرورهای عمومی Cobalt (در صورت محدودیت یکی، بعدی تست می‌شود)
+    for pub in ("https://api.cobalt.tools", "https://cobalt-api.kwiatekmiki.com"):
+        if pub not in instances:
+            instances.append(pub)
+
+    payload = json.dumps({
+        "url": youtube_url,
+        "downloadMode": "audio",
+        "audioFormat": "mp3",
+        "audioBitrate": "192",
+    }).encode("utf-8")
+
+    last_err = None
+    for base in instances:
+        api_url = base if base.endswith("/") else f"{base}/"
+        try:
+            print(f"[Cobalt] Trying {api_url} for {youtube_url}...", flush=True)
+            req = urllib.request.Request(
+                api_url,
+                data=payload,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+            status = data.get("status")
+            dl_url = data.get("url")
+            if status in ("tunnel", "redirect") and dl_url:
+                vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
+                vid_id = vid_id_match.group(1) if vid_id_match else "cobalt_music"
+                dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+
+                dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(dl_req, timeout=60) as dl_resp, open(dest_mp3, "wb") as out_f:
+                    out_f.write(dl_resp.read())
+
+                if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 1024:
+                    title = data.get("filename") or vid_id
+                    print(f"[Cobalt] Download OK: {dest_mp3} ({os.path.getsize(dest_mp3)} bytes)", flush=True)
+                    return {
+                        "title": title,
+                        "file": dest_mp3,
+                        "url": youtube_url,
+                        "duration": 0,
+                    }
+            else:
+                last_err = RuntimeError(f"Cobalt status={status}: {data}")
+                print(f"[Cobalt] Unexpected response from {base}: {last_err}", flush=True)
+        except Exception as e:
+            last_err = e
+            print(f"[Cobalt] Failed on {base}: {e}", flush=True)
+
+    raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
+
+
 def download_audio(query_or_url, out_path=None):
     """دستور پخش: جست‌وجو و دانلود فقط از یوتیوب (تا ۵ نتیجه اول).
     اگر یک نتیجه DRM داشته باشد یا خطا بدهد، خودکار سراغ نتیجه بعدی می‌رود.
@@ -217,12 +287,13 @@ def download_audio(query_or_url, out_path=None):
 
     fmt = "bestaudio/best/best*"
     attempts = [
-        (True, None, fmt),
-        (True, ["web", "web_safari"], fmt),
-        (True, ["mweb", "tv", "android"], fmt),
-        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt),
-        (False, None, fmt),
+        (True, ["android", "tv"], fmt),
+        (True, ["android", "tv", "mweb"], fmt),
         (False, ["android", "tv", "mweb"], fmt),
+        (True, ["tv", "web_safari", "web", "mweb", "android"], fmt),
+        (True, ["web", "web_safari"], fmt),
+        (True, None, fmt),
+        (False, None, fmt),
     ]
 
     info = None
@@ -287,16 +358,25 @@ def download_audio(query_or_url, out_path=None):
                 err_str = str(e)
                 print(f"YouTube yt-dlp failed ({label}): {err_str}", flush=True)
                 if "DRM protected" in err_str:
-                    print(f"Skipping candidate {idx} due to DRM protection; moving to next result...", flush=True)
                     drm_blocked = True
-                    break
+                    print(f"DRM error on ({label}) for candidate {idx}; trying next client...", flush=True)
 
         if info is not None and video_path:
             break
-        if not drm_blocked and idx < len(candidate_urls):
-            print(f"Candidate {idx} failed on all attempts; trying next candidate...", flush=True)
+        if idx < len(candidate_urls):
+            print(f"Candidate {idx} failed on all clients; trying next candidate...", flush=True)
 
     if info is None or not video_path:
+        # Fallback به Cobalt API در صورت شکست yt-dlp (مثلاً خطای DRM یا not a bot)
+        cobalt_candidates = [u for u in candidate_urls if u.startswith(("http://", "https://"))]
+        if cobalt_candidates:
+            print(f"All yt-dlp attempts failed; trying Cobalt API fallback on {len(cobalt_candidates)} candidate(s)...", flush=True)
+            for c_url in cobalt_candidates:
+                try:
+                    return download_via_cobalt(c_url, out_path=out_path)
+                except Exception as c_err:
+                    last_error = c_err
+                    print(f"[Cobalt] Candidate failed ({c_url}): {c_err}", flush=True)
         raise last_error or RuntimeError("دانلود از یوتیوب ناموفق بود.")
 
     vid_id = info.get("id", "music")
