@@ -549,6 +549,39 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     t = fa_to_en_digits(text.strip())
     start_time = time.time()
 
+    # ---------- دستورات شارژ گروه (فقط سازنده) ----------
+    if t.startswith("شارژ "):
+        if not is_creator(user_guid):
+            return await reply("⛔️ این دستور فقط برای سازنده ربات مجاز است.")
+        parts = t.split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            return await reply("❗️ فرمت درست: شارژ 30 (تعداد روز)")
+        days = int(parts[1])
+        if days <= 0:
+            return await reply("❗️ تعداد روز باید بیشتر از ۰ باشد.")
+        db.charge_group(chat_guid, days)
+        rem_days = int(db.get_group_charge_remaining(chat_guid) // 86400)
+        return await reply(f"✅ گروه به مدت {days} روز شارژ شد.\n⏳ اعتبار باقی‌مانده: حدود {rem_days} روز")
+
+    if t == "لغو شارژ":
+        if not is_creator(user_guid):
+            return await reply("⛔️ این دستور فقط برای سازنده ربات مجاز است.")
+        if db.remove_group_charge(chat_guid):
+            return await reply("🗑 شارژ این گروه حذف شد.")
+        return await reply("این گروه شارژ فعالی ندارد.")
+
+    if t == "اعتبار گروه":
+        rem_sec = db.get_group_charge_remaining(chat_guid)
+        if rem_sec <= 0:
+            return await reply("❌ شارژ این گروه تمام شده یا فعال نیست.")
+        days = int(rem_sec // 86400)
+        hours = int((rem_sec % 86400) // 3600)
+        return await reply(f"⏳ اعتبار باقی‌مانده گروه: {days} روز و {hours} ساعت")
+
+    # اگر شارژ گروه فعال نباشد، ربات فقط از سازنده دستور قبول می‌کند
+    if chat_guid and not db.is_group_charged(chat_guid) and not is_creator(user_guid):
+        return
+
     # اگر ربات خاموش است فقط مالک می‌تواند آن را روشن کند
     if not db.data.get("active", True) and not (is_owner(user_guid) and t in ["فعال", "روشن", "تغییر وضعیت"]):
         return
