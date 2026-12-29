@@ -663,6 +663,67 @@ def download_via_cobalt(youtube_url, out_path=None):
     raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
 
 
+def download_via_soundcloud(query_or_url, out_path=None):
+    """دانلود صوتی از SoundCloud با yt-dlp (بدون محدودیت ربات یوتیوب روی سرورهای ابری)."""
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک SoundCloud خالی است.")
+
+    is_sc_url = target.startswith(("http://", "https://")) and "soundcloud.com" in target.lower()
+    if target.startswith(("http://", "https://")) and not is_sc_url:
+        raise RuntimeError("لینک داده‌شده مربوط به SoundCloud نیست.")
+
+    search_target = target if is_sc_url else f"scsearch3:{target}"
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "noprogress": True,
+        "format": "bestaudio/best",
+        "outtmpl": os.path.join("downloads", "sc_%(id)s.%(ext)s"),
+        "retries": 2,
+        "fragment_retries": 2,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        },
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(search_target, download=True)
+        if isinstance(info, dict) and "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                raise RuntimeError(f"نتیجه‌ای در SoundCloud برای «{target}» پیدا نشد.")
+            info = entries[0]
+        raw_path = ydl.prepare_filename(info)
+
+    vid_id = info.get("id", "sc_music")
+    title = info.get("title") or target
+    url = info.get("webpage_url") or target
+    duration = int(info.get("duration") or 0)
+
+    dest_mp3 = out_path or os.path.join("downloads", f"sc_{vid_id}.mp3")
+    mp3_path = convert_video_to_mp3(raw_path, dest_mp3)
+
+    if os.path.exists(raw_path) and os.path.abspath(raw_path) != os.path.abspath(mp3_path):
+        try:
+            os.remove(raw_path)
+        except OSError:
+            pass
+
+    print(f"[SoundCloud OK] {title} -> {mp3_path}", flush=True)
+    return {
+        "title": title,
+        "file": mp3_path,
+        "url": url,
+        "duration": duration,
+    }
+
+
 def download_via_pytubefix(query_or_url, out_path=None):
     """دانلود صوتی از یوتیوب با کتابخانه pytubefix (جایگزین yt-dlp)."""
     from pytubefix import YouTube, Search
@@ -714,7 +775,16 @@ def download_via_pytubefix(query_or_url, out_path=None):
 
 
 def download_audio(query_or_url, out_path=None):
-    """دانلود سریع از یوتیوب: اول pytubefix، سپس yt-dlp با فرمت آزاد (و fallback به GFw YouTube و Cobalt)."""
+    """دانلود سریع: اول SoundCloud (منبع اصلی)، سپس pytubefix و yt-dlp یوتیوب (و fallback به GFw YouTube و Cobalt)."""
+    is_http = (query_or_url or "").strip().startswith(("http://", "https://"))
+    is_sc = is_http and "soundcloud.com" in query_or_url.lower()
+    if (not is_http) or is_sc:
+        try:
+            print(f"[SoundCloud] Trying: {query_or_url}", flush=True)
+            return download_via_soundcloud(query_or_url, out_path=out_path)
+        except Exception as sc_err:
+            print(f"[SoundCloud] Failed: {sc_err}", flush=True)
+
     try:
         print(f"[pytubefix] Trying: {query_or_url}", flush=True)
         return download_via_pytubefix(query_or_url, out_path=out_path)
