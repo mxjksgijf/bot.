@@ -2,7 +2,11 @@ import json
 import os
 import time
 
-DB_FILE = "bot_data.json"
+# اگر DB_PATH ست شده باشد همان را می‌گیرد؛ وگرنه در صورت وجود Volume روی /data ذخیره می‌کند
+DB_FILE = os.getenv(
+    "DB_PATH",
+    "/data/bot_data.json" if os.path.isdir("/data") else "bot_data.json"
+).strip()
 
 # سازنده ربات (ثابت)
 CREATOR_GUID = os.getenv("CREATOR_GUID", "U0HZiTa0fea1fad0451d56141e797be9").strip()
@@ -28,8 +32,11 @@ def _norm(guid):
 
 
 class Database:
-    def __init__(self, path=DB_FILE):
-        self.path = path
+    def __init__(self, path=None):
+        self.path = path or DB_FILE
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self.data = self._load()
         # در دیتای قدیمی، سازنده به عنوان مالک ذخیره شده بود
         if _norm(self.data.get("owner_guid")) == _norm(CREATOR_GUID):
@@ -45,6 +52,9 @@ class Database:
         return DEFAULT_DATA.copy()
 
     def save(self):
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False, indent=2)
 
