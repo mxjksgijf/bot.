@@ -1343,8 +1343,27 @@ if __name__ == "__main__":
 
             await asyncio.sleep(2)
 
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class KeepAliveHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def log_message(self, format, *args):
+            pass
+
+    def start_keep_alive_server():
+        port = int(os.getenv("PORT", 10000))
+        server = HTTPServer(("0.0.0.0", port), KeepAliveHandler)
+        print(f"Keep-Alive server listening on port {port}...", flush=True)
+        server.serve_forever()
+
     async def main():
         async with Client(name=session_name) as client:
             await poll_loop(client)
 
+    threading.Thread(target=start_keep_alive_server, daemon=True).start()
     asyncio.run(main())
