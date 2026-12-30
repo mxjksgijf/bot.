@@ -675,11 +675,12 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     u_enc = urllib.parse.quote(youtube_url, safe="")
     k_enc = urllib.parse.quote(api_key, safe="")
     base_https = GFW_YT_BASE.replace("http://", "https://", 1) if GFW_YT_BASE.startswith("http://") else GFW_YT_BASE
-    ep = f"{base_https}/youtube?url={u_enc}&api_key={k_enc}"
+    ep = f"{base_https}/youtube?url={u_enc}&api_key={k_enc}&quality=audio"
 
     headers = {
         "User-Agent": "Mozilla/5.0",
         "Accept": "application/json",
+        "X-API-Key": api_key,
     }
 
     print(f"[GFw YouTube] Calling {base_https}/youtube?url={youtube_url}&api_key=***", flush=True)
@@ -703,6 +704,7 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
                 os.remove(raw_audio)
             except OSError:
                 pass
+        cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
         print(f"[GFw YouTube OK] {title} -> {mp3_path}", flush=True)
         return {
             "title": str(title),
@@ -897,12 +899,17 @@ def download_via_gfw_music(query_or_url, out_path=None):
 
 
 def download_audio(query_or_url, out_path=None):
-    """دانلود و پخش فقط از GFw Music Search و لینک مستقیم download_url آن."""
+    """دانلود از GFw YouTube (برای لینک یوتیوب) یا GFw Music Search (برای نام آهنگ)."""
     target = (query_or_url or "").strip()
     if not target:
-        raise RuntimeError("نام آهنگ خالی است.")
+        raise RuntimeError("نام آهنگ یا لینک خالی است.")
 
-    print(f"[GFw Music ONLY] Searching and downloading first result for: {target}", flush=True)
+    low = target.lower()
+    if "youtube.com/" in low or "youtu.be/" in low:
+        print(f"[GFw YouTube] Direct link: {target}", flush=True)
+        return download_via_gfw_youtube(target, out_path=out_path)
+
+    print(f"[GFw Music] Searching and downloading first result for: {target}", flush=True)
     return download_via_gfw_music(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
