@@ -243,13 +243,100 @@ def search_musicbrainz_music(query, max_results=5):
     return results
 
 
+def search_youtube_music(query, max_results=5):
+    """جست‌وجوی مستقیم آهنگ/ویدیو در یوتیوب (بدون نیاز به API Key)."""
+    results = []
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    }
+    try:
+        url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+        if m:
+            try:
+                data = json.loads(m.group(1))
+                contents = (
+                    data.get("contents", {})
+                    .get("twoColumnSearchResultsRenderer", {})
+                    .get("primaryContents", {})
+                    .get("sectionListRenderer", {})
+                    .get("contents", [])
+                )
+                seen = set()
+                for section in contents:
+                    items = section.get("itemSectionRenderer", {}).get("contents", [])
+                    for item in items:
+                        vr = item.get("videoRenderer")
+                        if not vr:
+                            continue
+                        vid = vr.get("videoId")
+                        if not vid or vid in seen:
+                            continue
+                        seen.add(vid)
+                        runs = (vr.get("title") or {}).get("runs") or []
+                        title = "".join(r.get("text", "") for r in runs).strip() or query
+                        dur_text = ((vr.get("lengthText") or {}).get("simpleText") or "").strip()
+                        duration = 0
+                        if dur_text:
+                            parts = [int(p) for p in dur_text.split(":") if p.isdigit()]
+                            for p in parts:
+                                duration = duration * 60 + p
+                        results.append({
+                            "id": len(results) + 1,
+                            "title": title,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                            "duration": duration,
+                            "source": "YouTube",
+                            "preview": "",
+                        })
+                        if len(results) >= max_results:
+                            return results
+            except Exception as parse_err:
+                print(f"YouTube JSON parse fallback: {parse_err}", flush=True)
+
+        # Fallback regex اگر ساختار ytInitialData تغییر کرده بود
+        seen = set()
+        for vid in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html):
+            if vid in seen:
+                continue
+            seen.add(vid)
+            results.append({
+                "id": len(results) + 1,
+                "title": query,
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "duration": 0,
+                "source": "YouTube",
+                "preview": "",
+            })
+            if len(results) >= max_results:
+                break
+    except Exception as e:
+        print(f"YouTube Search Error: {e}", flush=True)
+    return results
+
+
 def google_search_music(query, max_results=5):
     """دستور سرچ:
-    1) جست‌وجو با GFw Music Search API (منبع اصلی)
-    2) Fallback به Deezer API
-    3) Fallback به iTunes Search API
-    4) Fallback به MusicBrainz API
+    1) جست‌وجو در یوتیوب (منبع اصلی سرچ)
+    2) Fallback به GFw Music Search API
+    3) Fallback به Deezer API
+    4) Fallback به iTunes Search API
+    5) Fallback به MusicBrainz API
     """
+    yt_results = search_youtube_music(query, max_results=max_results)
+    if yt_results:
+        print(f"Search OK via YouTube: {len(yt_results)} results", flush=True)
+        return yt_results
+
     if _get_gfw_music_search_key():
         try:
             results = search_gfw_music(query, max_results=max_results)
@@ -899,7 +986,7 @@ def download_via_gfw_music(query_or_url, out_path=None):
 
 
 def download_audio(query_or_url, out_path=None):
-    """دانلود از GFw YouTube (برای لینک یوتیوب) یا GFw Music Search (برای نام آهنگ)."""
+    """پخش از GFw Music (ساندکلود/موزیک) و دانلود لینک مستقیم یوتیوب در صورت ارسال لینک."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک خالی است.")
@@ -909,7 +996,7 @@ def download_audio(query_or_url, out_path=None):
         print(f"[GFw YouTube] Direct link: {target}", flush=True)
         return download_via_gfw_youtube(target, out_path=out_path)
 
-    print(f"[GFw Music] Searching and downloading first result for: {target}", flush=True)
+    print(f"[GFw Music / SoundCloud] Downloading for: {target}", flush=True)
     return download_via_gfw_music(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
