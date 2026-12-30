@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -262,38 +263,66 @@ def _mask_secret_url(url):
     return re.sub(r"((?:api_key|apikey|key)=)[^&\s]+", r"\1***", str(url), flags=re.I)
 
 
-def _http_get_json(url, headers=None, timeout=25):
-    req_headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+def _http_get_json(url, headers=None, timeout=15, retries=3):
+    req_headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+        "Connection": "close",
+    }
     if headers:
         req_headers.update(headers)
     safe_url = _mask_secret_url(url)
-    req = urllib.request.Request(url, headers=req_headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", resp.getcode())
-            raw = resp.read().decode("utf-8", errors="ignore")
-            print(f"[HTTP {status}] {safe_url}\n[RAW RESPONSE] {raw[:500]}", flush=True)
-            if not raw.strip():
-                raise RuntimeError(f"Empty response body (HTTP {status}) from {safe_url}")
-            return json.loads(raw)
-    except urllib.error.HTTPError as e:
-        err_body = ""
+    last_err = None
+    for attempt in range(1, max(1, retries) + 1):
+        req = urllib.request.Request(url, headers=req_headers)
         try:
-            err_body = e.read().decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-        print(f"[HTTP ERROR {e.code}] {safe_url}\n[RAW ERROR] {err_body[:500]}", flush=True)
-        raise RuntimeError(f"HTTP {e.code}: {err_body[:200] or e.reason}")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                raw = resp.read().decode("utf-8", errors="ignore")
+                print(f"[HTTP {status}] {safe_url}\n[RAW RESPONSE] {raw[:500]}", flush=True)
+                if not raw.strip():
+                    raise RuntimeError(f"Empty response body (HTTP {status}) from {safe_url}")
+                return json.loads(raw)
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            print(f"[HTTP ERROR {e.code}] {safe_url}\n[RAW ERROR] {err_body[:500]}", flush=True)
+            raise RuntimeError(f"HTTP {e.code}: {err_body[:200] or e.reason}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            last_err = e
+            print(f"[HTTP RETRY {attempt}/{retries}] {safe_url}: {e}", flush=True)
+            if attempt < retries:
+                time.sleep(1.5)
+    raise last_err or RuntimeError(f"Request failed for {safe_url}")
 
 
-def _download_binary(url, dest_path, headers=None, timeout=90):
-    req_headers = {"User-Agent": "Mozilla/5.0"}
+def _download_binary(url, dest_path, headers=None, timeout=30, retries=3):
+    req_headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Connection": "close",
+    }
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out_f:
-        out_f.write(resp.read())
-    return os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024
+    safe_url = _mask_secret_url(url)
+    last_err = None
+    for attempt in range(1, max(1, retries) + 1):
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out_f:
+                out_f.write(resp.read())
+            if os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024:
+                return True
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            last_err = e
+            print(f"[DOWNLOAD RETRY {attempt}/{retries}] {safe_url}: {e}", flush=True)
+            if attempt < retries:
+                time.sleep(1.5)
+    if last_err:
+        raise last_err
+    return False
 
 
 def _extract_media_url(obj):
@@ -344,10 +373,7 @@ def search_gfw_music(query, max_results=5):
     q_enc = urllib.parse.quote(query, safe="")
     k_enc = urllib.parse.quote(api_key, safe="")
     endpoints = [
-        f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}&key={k_enc}",
-        f"{GFW_MUSIC_SEARCH_BASE}?query={q_enc}&key={k_enc}",
         f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}&apikey={k_enc}",
-        f"{GFW_MUSIC_SEARCH_BASE}?q={q_enc}",
     ]
 
     last_err = None
