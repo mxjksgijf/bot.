@@ -10,6 +10,49 @@ import yt_dlp
 
 os.makedirs("downloads", exist_ok=True)
 
+def cleanup_downloads(folder="downloads", max_files=5, max_age_seconds=3600, keep_paths=None):
+    """پاک‌سازی خودکار فایل‌های قدیمی پوشه downloads برای خالی ماندن حافظه سرور."""
+    if not os.path.isdir(folder):
+        return 0
+    keep = {os.path.abspath(p) for p in (keep_paths or []) if p}
+    now = time.time()
+    files = []
+    removed = 0
+
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        abs_path = os.path.abspath(path)
+        if abs_path in keep:
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if max_age_seconds and (now - mtime) > max_age_seconds:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+        else:
+            files.append((mtime, path))
+
+    # اگر تعداد فایل‌های باقی‌مانده از max_files بیشتر بود، قدیمی‌ترین‌ها را حذف کن
+    if max_files is not None and len(files) > max_files:
+        files.sort(key=lambda x: x[0])
+        for _, path in files[: len(files) - max_files]:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+
+    if removed:
+        print(f"[Cleanup] Removed {removed} old file(s) from {folder}/", flush=True)
+    return removed
+
 COOKIES_FILE = "cookies.txt"
 
 
@@ -841,6 +884,7 @@ def download_via_gfw_music(query_or_url, out_path=None):
                 os.remove(raw_file)
             except OSError:
                 pass
+        cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
         print(f"[GFw Music OK] {title} -> {mp3_path}", flush=True)
         return {
             "title": str(title),
