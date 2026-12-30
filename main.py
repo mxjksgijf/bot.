@@ -7,6 +7,7 @@ from pathlib import Path
 from database import Database
 from audio_engine import (
     google_search_music,
+    search_youtube_music,
     search_gfw_music,
     search_deezer_music,
     search_itunes_music,
@@ -430,6 +431,7 @@ async def fetch_replied_message(client, chat_guid, replied_msg_id):
 HELP_TEXT = """🎵 پخش و جست‌وجو
 ━━━━━━━━
 ┊سرچ + نام آهنگ
+┊سرچ یوتیوب + نام آهنگ
 ┊سرچ موزیک + عبارت
 ┊خواننده + نام خواننده
 ┊پخش + نام آهنگ
@@ -724,6 +726,24 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در پخش نتیجه جست‌وجو ({src_label}): {e}")
 
+    elif t.startswith("سرچ یوتیوب "):
+        query = t[len("سرچ یوتیوب "):].strip()
+        if not query:
+            return await reply("❌ نام آهنگ را بعد از «سرچ یوتیوب» بنویسید.")
+
+        await reply(f"🔎 در حال جست‌وجو در یوتیوب برای «{query}»...")
+        results = await asyncio.to_thread(search_youtube_music, query, 5)
+        if not results:
+            return await reply(f"❌ نتیجه‌ای در یوتیوب برای «{query}» پیدا نشد.")
+
+        player.last_search[user_guid] = results
+        lines = ["🎬 نتایج جست‌وجوی یوتیوب:"]
+        for r in results:
+            dur = format_time(r.get("duration") or 0) if r.get("duration") else "--:--"
+            lines.append(f"{r['id']}. {r['title']} ({dur})\n{r['url']}")
+        lines.append("\nبرای پخش هر مورد، شماره آن را بفرستید.")
+        await reply("\n\n".join(lines))
+
     elif t.startswith("سرچ موزیک ") or t.startswith("سرچ ") or t.startswith("خواننده "):
         query = re.sub(r"^(سرچ موزیک|سرچ|خواننده)\s+", "", t).strip()
         results = []
@@ -763,8 +783,11 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             item = results[idx]
             await reply(f"⏳ در حال دانلود و پخش: {item['title']} ...")
             try:
-                search_term = item.get("title") or item.get("url")
                 src_name = item.get("source") or "YouTube"
+                if src_name == "YouTube" and item.get("url"):
+                    search_term = item["url"]
+                else:
+                    search_term = item.get("title") or item.get("url")
                 track = await asyncio.to_thread(download_audio, search_term)
                 player.current = track
                 await play_track_file(
