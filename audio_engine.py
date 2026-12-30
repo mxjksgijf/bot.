@@ -986,15 +986,37 @@ def download_via_gfw_music(query_or_url, out_path=None):
 
 
 def download_audio(query_or_url, out_path=None):
-    """پخش از GFw Music (ساندکلود/موزیک) و دانلود لینک مستقیم یوتیوب در صورت ارسال لینک."""
+    """پخش از GFw Music و دانلود لینک مستقیم یوتیوب با Fallback خودکار به Cobalt و pytubefix."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک خالی است.")
 
     low = target.lower()
     if "youtube.com/" in low or "youtu.be/" in low:
-        print(f"[GFw YouTube] Direct link: {target}", flush=True)
-        return download_via_gfw_youtube(target, out_path=out_path)
+        errors = []
+        # ۱) اولویت اول: GFw YouTube API
+        try:
+            print(f"[GFw YouTube] Direct link: {target}", flush=True)
+            return download_via_gfw_youtube(target, out_path=out_path)
+        except Exception as e:
+            errors.append(f"GFw YouTube: {e}")
+            print(f"[GFw YouTube FAILED] {e} -> trying Cobalt...", flush=True)
+
+        # ۲) Fallback اول: Cobalt API
+        try:
+            return download_via_cobalt(target, out_path=out_path)
+        except Exception as e:
+            errors.append(f"Cobalt: {e}")
+            print(f"[Cobalt FAILED] {e} -> trying pytubefix...", flush=True)
+
+        # ۳) Fallback دوم: pytubefix
+        try:
+            return download_via_pytubefix(target, out_path=out_path)
+        except Exception as e:
+            errors.append(f"pytubefix: {e}")
+            print(f"[pytubefix FAILED] {e}", flush=True)
+
+        raise RuntimeError("همه روش‌های دانلود یوتیوب ناموفق بودند:\n" + "\n".join(errors))
 
     print(f"[GFw Music / SoundCloud] Downloading for: {target}", flush=True)
     return download_via_gfw_music(target, out_path=out_path)
