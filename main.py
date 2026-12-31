@@ -97,6 +97,16 @@ SEND_AUDIO_FILE = {}  # {chat_guid: True/False}
 ACTIVE_TASKS = {}  # {chat_guid: {"player": ..., "progress_task": ..., "msg_id": ...}}
 # قفل جلوگیری از تداخل و خش‌خش هنگام اعمال همزمان افکت‌های صوتی
 FX_LOCK = asyncio.Lock()
+DOWNLOAD_HARD_TIMEOUT = int(os.getenv("DOWNLOAD_HARD_TIMEOUT", "50") or 50)
+
+
+async def run_download_with_timeout(fn, *args, timeout=None):
+    """اجرای دانلود با سقف زمانی قطعی تا ربات هرگز روی پیام «در حال دانلود» قفل نشود."""
+    limit = int(timeout or DOWNLOAD_HARD_TIMEOUT)
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=limit)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"دانلود در مهلت {limit} ثانیه تکمیل نشد و به‌صورت خودکار لغو گردید.")
 
 def format_time(seconds):
     seconds = max(0, int(seconds or 0))
@@ -769,7 +779,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         )
         try:
             search_term = first.get("title") or query
-            track = await asyncio.to_thread(download_audio, search_term)
+            track = await run_download_with_timeout(download_audio, search_term)
             player.current = track
             await play_track_file(
                 client,
@@ -862,7 +872,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         try:
             search_term = first.get("title") or query
             src_name = first.get("source") or "YouTube"
-            track = await asyncio.to_thread(download_audio, search_term)
+            track = await run_download_with_timeout(download_audio, search_term)
             player.current = track
             await play_track_file(
                 client,
@@ -896,15 +906,14 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                         search_term = item_url or item.get("title")
                     else:
                         search_term = item.get("title") or item_url
-                    track = await asyncio.to_thread(download_8d_audio, search_term)
+                    track = await run_download_with_timeout(download_8d_audio, search_term)
                     display_title = item.get("title") or track.get("title") or search_term
                     if "(8d)" not in display_title.lower():
                         display_title = f"{display_title} (8D)"
                     play_source = "8D Audio"
                 elif src_name == "Google":
                     search_term = item_url or item.get("title") or item.get("query") or ""
-                    track = await asyncio.to_thread(
-                        download_from_google_result,
+                    track = await run_download_with_timeout(download_from_google_result,
                         item_url,
                         item.get("title") or "",
                         item.get("query") or "",
@@ -913,12 +922,12 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                     play_source = track.get("source") or "Google"
                 elif src_name == "YouTube" and item_url:
                     search_term = item_url
-                    track = await asyncio.to_thread(download_audio, search_term, None, item.get("title"))
+                    track = await run_download_with_timeout(download_audio, search_term, None, item.get("title"))
                     display_title = item.get("title") or track.get("title") or search_term
                     play_source = track.get("source") or src_name
                 else:
                     search_term = item.get("title") or item_url
-                    track = await asyncio.to_thread(download_audio, search_term)
+                    track = await run_download_with_timeout(download_audio, search_term)
                     display_title = item.get("title") or track.get("title") or search_term
                     play_source = src_name
                 player.current = track
@@ -973,19 +982,19 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 url = extract_first_url(rtext)
                 if url and is_spotify_url(url):
                     await reply("🎧 در حال دریافت و دانلود آهنگ از اسپاتیفای ...")
-                    track = await asyncio.to_thread(download_spotify_audio, url)
+                    track = await run_download_with_timeout(download_spotify_audio, url)
                     player.current = track
                     await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "Spotify", track.get("duration") or 0, source="Spotify")
                     return
                 elif url and is_youtube_url(url):
                     await reply("⏳ در حال دانلود از لینک یوتیوب ...")
-                    track = await asyncio.to_thread(download_audio, url)
+                    track = await run_download_with_timeout(download_audio, url)
                     player.current = track
                     await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source=track.get("source") or "YouTube")
                     return
                 else:
                     await reply(f"⏳ در حال جست‌وجو و دانلود: {rtext}")
-                    track = await asyncio.to_thread(download_audio, rtext)
+                    track = await run_download_with_timeout(download_audio, rtext)
                     player.current = track
                     source = "YouTube" if "youtube" in (track.get("url") or "") else "SoundCloud"
                     await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or rtext, track.get("duration") or 0, source=source)
@@ -1001,7 +1010,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             return await reply("❌ نام آهنگ یا لینک اسپاتیفای را بعد از دستور بنویسید.")
         await reply(f"🎧 در حال جست‌وجو و دانلود مستقیم از اسپاتیفای: «{query}» ...")
         try:
-            track = await asyncio.to_thread(download_spotify_audio, query)
+            track = await run_download_with_timeout(download_spotify_audio, query)
             player.current = track
             await play_track_file(
                 client,
@@ -1048,7 +1057,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 fb_query = query
                 await reply(f"⏳ پیدا شد: {yt_title}\nدر حال دانلود از یوتیوب و پخش ...")
         try:
-            track = await asyncio.to_thread(download_audio, yt_url, None, fb_query)
+            track = await run_download_with_timeout(download_audio, yt_url, None, fb_query)
             player.current = track
             await play_track_file(
                 client,
@@ -1070,7 +1079,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         try:
             if url:
                 await reply("🌐 در حال بررسی و دانلود مستقیم از لینک ...")
-                track = await asyncio.to_thread(download_from_google_result, url, "", query)
+                track = await run_download_with_timeout(download_from_google_result, url, "", query)
                 display_title = track.get("title") or query
             else:
                 await reply(f"🌐 در حال جست‌وجوی مستقیم در گوگل برای «{query}» ...")
@@ -1083,7 +1092,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 domain = urllib.parse.urlparse(first.get("url") or "").netloc.replace("www.", "")
                 dom_tag = f" ({domain})" if domain else ""
                 await reply(f"⏳ پیدا شد در گوگل: {first['title']}{dom_tag}\nدر حال استخراج و دانلود مستقیم MP3 ...")
-                track = await asyncio.to_thread(download_first_from_google_results, results, query)
+                track = await run_download_with_timeout(download_first_from_google_results, results, query)
                 display_title = track.get("title") or first.get("title") or query
 
             player.current = track
@@ -1105,7 +1114,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             return await reply("❌ نام آهنگ را بعد از دستور «پخش 8D» بنویسید.")
         await reply(f"🎧 در حال جست‌وجو و آماده‌سازی نسخه 8D برای «{query}»...")
         try:
-            track = await asyncio.to_thread(download_8d_audio, query)
+            track = await run_download_with_timeout(download_8d_audio, query)
             player.current = track
             await play_track_file(
                 client,
@@ -1125,17 +1134,17 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             url = extract_first_url(query)
             if url and is_spotify_url(url):
                 await reply("🎧 در حال دریافت و دانلود مستقیم از لینک اسپاتیفای ...")
-                track = await asyncio.to_thread(download_spotify_audio, url)
+                track = await run_download_with_timeout(download_spotify_audio, url)
                 player.current = track
                 await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "Spotify", track.get("duration") or 0, source="Spotify")
             elif url and is_youtube_url(url):
                 await reply("⏳ در حال دانلود از لینک یوتیوب ...")
-                track = await asyncio.to_thread(download_audio, url)
+                track = await run_download_with_timeout(download_audio, url)
                 player.current = track
                 await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source=track.get("source") or "YouTube")
             else:
                 await reply(f"⏳ در حال جست‌وجو و دانلود: {query}")
-                track = await asyncio.to_thread(download_audio, query)
+                track = await run_download_with_timeout(download_audio, query)
                 player.current = track
                 source = "YouTube" if "youtube" in (track.get("url") or "") else "SoundCloud"
                 await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or query, track.get("duration") or 0, source=source)
