@@ -18,8 +18,10 @@ from audio_engine import (
     search_musicbrainz_music,
     search_parssource_music,
     search_8d_music,
+    search_google_web_music,
     download_audio,
     download_8d_audio,
+    download_from_google_result,
     download_via_gfw_spotify,
     apply_audio_effects,
     get_audio_duration,
@@ -30,6 +32,8 @@ RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.b
 RE_SP_URL = re.compile(r"https?://open\.spotify\.com/[^\s]+", re.I)
 RE_FIRST_URL = re.compile(r"https?://[^\s]+")
 RE_SEARCH_8D = re.compile(r"^(?:سرچ\s+(?:d8|8d)|(?:d8|8d)\s+سرچ)\s+", re.I)
+RE_SEARCH_GOOGLE = re.compile(r"^(?:سرچ\s+گوگل|گوگل\s+سرچ|جستجو\s+گوگل|جست‌وجو\s+گوگل)\s+", re.I)
+RE_PLAY_GOOGLE = re.compile(r"^(?:پخش\s+از\s+گوگل|پخش\s+گوگل|گوگل)\s+", re.I)
 RE_PLAY_8D = re.compile(r"^پخش\s+(?:8d|d8)\s+", re.I)
 RE_TREBLE = re.compile(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", re.I)
 RE_DIGITS = re.compile(r"\d+")
@@ -474,6 +478,8 @@ async def fetch_replied_message(client, chat_guid, replied_msg_id):
 HELP_TEXT = """🎵 پخش و جست‌وجو
 ━━━━━━━━
 ┊سرچ + نام آهنگ
+┊سرچ گوگل + نام آهنگ
+┊پخش گوگل + نام آهنگ
 ┊سرچ یوتیوب + نام آهنگ
 ┊سرچ D8 + نام آهنگ
 ┊پخش 8D + نام آهنگ
@@ -771,6 +777,28 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در پخش نتیجه جست‌وجو ({src_label}): {e}")
 
+    elif RE_SEARCH_GOOGLE.match(t):
+        query = RE_SEARCH_GOOGLE.sub("", t).strip()
+        if not query:
+            return await reply("❌ نام آهنگ را بعد از «سرچ گوگل» بنویسید.")
+
+        await reply(f"🌐 در حال جست‌وجو در گوگل برای «{query}»...")
+        try:
+            results = await asyncio.to_thread(search_google_web_music, query, 5)
+            if not results:
+                return await reply(f"❌ نتیجه‌ای در گوگل برای «{query}» پیدا نشد.")
+
+            player.last_search[user_guid] = results
+            lines = [f"🌐 نتایج جست‌وجوی گوگل برای «{query}»:"]
+            for r in results:
+                domain = urllib.parse.urlparse(r.get("url") or "").netloc.replace("www.", "")
+                dom_tag = f" ({domain})" if domain else ""
+                lines.append(f"{r['id']}. {r['title']}{dom_tag}\n{r['url']}")
+            lines.append("\nبرای دانلود و پخش هر مورد، شماره آن را بفرستید.")
+            await reply("\n\n".join(lines))
+        except Exception as e:
+            await reply(f"❌ خطا در سرچ گوگل: {e}")
+
     elif t.startswith("سرچ یوتیوب "):
         query = t[len("سرچ یوتیوب "):].strip()
         if not query:
@@ -867,6 +895,16 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                     if "(8d)" not in display_title.lower():
                         display_title = f"{display_title} (8D)"
                     play_source = "8D Audio"
+                elif src_name == "Google":
+                    search_term = item_url or item.get("title") or item.get("query") or ""
+                    track = await asyncio.to_thread(
+                        download_from_google_result,
+                        item_url,
+                        item.get("title") or "",
+                        item.get("query") or "",
+                    )
+                    display_title = track.get("title") or item.get("title") or item.get("query") or search_term
+                    play_source = track.get("source") or "Google"
                 elif src_name == "YouTube" and item_url:
                     search_term = item_url
                     track = await asyncio.to_thread(download_audio, search_term, None, item.get("title"))
@@ -1034,6 +1072,50 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             )
         except Exception as e:
             await reply(f"❌ خطا در دانلود از یوتیوب: {e}")
+
+    elif RE_PLAY_GOOGLE.match(t):
+        query = RE_PLAY_GOOGLE.sub("", t).strip()
+        if not query:
+            return await reply("❌ نام آهنگ را بعد از دستور «پخش گوگل» بنویسید.")
+        url = extract_first_url(query)
+        try:
+            if url:
+                await reply("🌐 در حال بررسی و دانلود مستقیم از لینک گوگل ...")
+                track = await asyncio.to_thread(download_from_google_result, url, "", query)
+                display_title = track.get("title") or query
+            else:
+                await reply(f"🌐 در حال جست‌وجو در گوگل برای «{query}» ...")
+                results = await asyncio.to_thread(search_google_web_music, query, 3)
+                if not results:
+                    await reply(f"ℹ️ نتیجه‌ای در گوگل پیدا نشد؛ در حال دانلود «{query}» از منبع جایگزین ...")
+                    track = await asyncio.to_thread(download_audio, query)
+                    display_title = track.get("title") or query
+                else:
+                    player.last_search[user_guid] = results
+                    first = results[0]
+                    domain = urllib.parse.urlparse(first.get("url") or "").netloc.replace("www.", "")
+                    dom_tag = f" ({domain})" if domain else ""
+                    await reply(f"⏳ پیدا شد: {first['title']}{dom_tag}\nدر حال دانلود و پخش ...")
+                    track = await asyncio.to_thread(
+                        download_from_google_result,
+                        first.get("url") or "",
+                        first.get("title") or "",
+                        query,
+                    )
+                    display_title = track.get("title") or first.get("title") or query
+
+            player.current = track
+            await play_track_file(
+                client,
+                chat_guid,
+                reply,
+                track.get("file"),
+                display_title,
+                track.get("duration") or 0,
+                source=track.get("source") or "Google",
+            )
+        except Exception as e:
+            await reply(f"❌ خطا در پخش گوگل: {e}")
 
     elif RE_PLAY_8D.match(t):
         query = RE_PLAY_8D.sub("", t).strip()
