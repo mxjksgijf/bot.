@@ -1,8 +1,12 @@
+import asyncio
+import json
+import logging
 import os
-import time
 import random
 import re
-import logging
+import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from database import Database
 from audio_engine import (
@@ -12,10 +16,23 @@ from audio_engine import (
     search_deezer_music,
     search_itunes_music,
     search_musicbrainz_music,
+    search_parssource_music,
     download_audio,
+    download_8d_audio,
     download_via_gfw_spotify,
     apply_audio_effects,
+    get_audio_duration,
 )
+
+# پیش‌کامپایل الگوهای پرتکرار برای سرعت بالاتر در پردازش پیام‌ها
+RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
+RE_SP_URL = re.compile(r"https?://open\.spotify\.com/[^\s]+", re.I)
+RE_FIRST_URL = re.compile(r"https?://[^\s]+")
+RE_SEARCH_8D = re.compile(r"^(?:سرچ\s+(?:d8|8d)|(?:d8|8d)\s+سرچ)\s+", re.I)
+RE_PLAY_8D = re.compile(r"^پخش\s+(?:8d|d8)\s+", re.I)
+RE_TREBLE = re.compile(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", re.I)
+RE_DIGITS = re.compile(r"\d+")
+RE_FLOAT = re.compile(r"\d+(?:\.\d+)?")
 
 logging.basicConfig(level=logging.INFO)
 
@@ -53,7 +70,7 @@ class PlayerState:
         self.speed = 1.0
         self.bass = 0
         self.treble = 0
-        self.quality = 256
+        self.quality = 320
         self.position = 0
         self.voice_chat_id = None
         self.vc_conn = None
@@ -62,7 +79,6 @@ class PlayerState:
 
 player = PlayerState()
 
-import asyncio
 
 # ذخیره وضعیت ارسال فایل آهنگ برای هر گروه (پیش‌فرض: روشن)
 SEND_AUDIO_FILE = {}  # {chat_guid: True/False}
@@ -76,88 +92,99 @@ def format_time(seconds):
     m, s = divmod(seconds, 60)
     return f"{m:02d}:{s:02d}"
 
-def _make_bar(value, max_val=100, length=10, fill_char="■", empty_char="□"):
+def _make_bar(value, max_val=100, length=8, fill_char="▰", empty_char="▱"):
     pct = max(0, min(100, int((value / max_val) * 100))) if max_val > 0 else 0
-    filled = max(0, min(length, int((pct / 100) * length)))
+    filled = max(0, min(length, int(round((pct / 100) * length))))
     return fill_char * filled + empty_char * (length - filled), pct
 
-def build_progress_text(title, source, elapsed, duration, status="در حال پخش", requester="کاربر"):
-    if duration and duration > 0:
-        pct = min(100, int((elapsed / duration) * 100))
-        filled = min(16, int((elapsed / duration) * 16))
-    else:
-        pct = 0
-        filled = 0
-    prog_bar = "█" * filled + "░" * (16 - filled)
+def _make_timeline(elapsed, duration, length=14):
+    if not duration or duration <= 0:
+        return "━" * 2 + "●" + "─" * (length - 3), 0
+    ratio = max(0.0, min(1.0, elapsed / duration))
+    pct = int(round(ratio * 100))
+    pos = min(length - 1, int(round(ratio * (length - 1))))
+    bar = ("━" * pos) + "●" + ("─" * (length - 1 - pos))
+    return bar, pct
 
+def build_progress_text(title, source, elapsed, duration, status="در حال پخش ▶️", requester="کاربر"):
+    prog_bar, pct = _make_timeline(elapsed, duration, length=14)
     vol_val = int(getattr(player, "volume", 100))
-    vol_bar, _ = _make_bar(min(vol_val, 100), max_val=100, length=10)
-    vol_pct = vol_val
-    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0), max_val=100, length=10)
-    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0), max_val=100, length=10)
+    vol_bar, _ = _make_bar(min(vol_val, 100), max_val=100, length=8)
+    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0), max_val=100, length=8)
+    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0), max_val=100, length=8)
 
     repeat_map = {"off": "خاموش", "track": "آهنگ", "list": "لیست"}
     repeat_fa = repeat_map.get(getattr(player, "repeat", "off"), "خاموش")
     queue_len = len(getattr(player, "queue", []))
     speed = getattr(player, "speed", 1.0)
+    quality = getattr(player, "quality", 320)
+    is_8d = "8d" in str(source).lower() or "(8d)" in str(title).lower()
+    mode_badge = "8D Surround 🎧" if is_8d else "Hi-Fi Stereo 🎵"
     channel = os.getenv("CHANNEL_ID", "").strip()
-    channel_line = f"\n• کانال رسمی : {channel}" if channel else ""
+    channel_line = f"\n┃ 📢 کانال : {channel}" if channel else ""
 
-    now_str = time.strftime("%Y/%m/%d - %H:%M:%S")
+    dur_label = format_time(duration) if duration and duration > 0 else "LIVE"
     return (
-        f"╭───── ⸝ Now ♪ Playing ⸝ ─────╮\n"
-        f"🎼 عنوان : 『 {title} 』\n\n"
-        f"📊 اطلاعات پخش\n"
-        f"• وضعیت : {status}\n"
-        f"• درخواست : {requester}\n"
-        f"• پخش در : گروه\n"
-        f"• دیتا : منبع : {source}\n"
-        f"• صف انتظار : {queue_len} موزیک \\ تکرار : {repeat_fa}\n"
-        f"• تایم : {now_str}\n\n"
-        f"🎚 اکولایزر و خروجی\n"
-        f"• قدرت صدا : [{vol_bar}] {vol_pct}%\n"
-        f"• کوبش (بیس) : [{bass_bar}] {bass_pct}%\n"
-        f"• شفافیت (تریبل) : [{treble_bar}] {treble_pct}%\n"
-        f"• کیفیت : {getattr(player, 'quality', 192)}kbps HQ • {speed}x\n\n"
-        f"{format_time(elapsed)} {prog_bar}\n"
-        f"{format_time(duration)} ({pct}%)\n"
-        f"       ⇄   ◃◃   ||   ▹▹   ↻"
+        f"╭━━━ 🎧 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴 🎧 ━━━╮\n"
+        f"┃ 🎼 {title}\n"
+        f"┣━━━━━━━━━━━━━━━━━━━━━━━┫\n"
+        f"┃ ◉ وضعیت : {status}\n"
+        f"┃ ◉ منبع : {source} • {mode_badge}\n"
+        f"┃ ◉ کیفیت : {quality}kbps • 48kHz • {speed}x\n"
+        f"┃ ◉ صف : {queue_len} آهنگ  |  تکرار : {repeat_fa}\n"
+        f"┣━━━━ 🎚 اکولایزر صدا ━━━━┫\n"
+        f"┃ 🔊 ولوم  : {vol_bar} {vol_val}%\n"
+        f"┃ 🥁 بیس   : {bass_bar} {bass_pct}%\n"
+        f"┃ ✨ تریبل : {treble_bar} {treble_pct}%\n"
+        f"┣━━━━━━━━━━━━━━━━━━━━━━━┫\n"
+        f"┃ {format_time(elapsed)} {prog_bar} {dur_label}\n"
+        f"┃        ⇄  ◃◃  ||  ▹▹  ↻  ({pct}%)"
         f"{channel_line}\n"
-        f"╰─────────────────────────╯"
+        f"╰━━━━━━━━━━━━━━━━━━━━━━━╯"
     )
 
-async def live_progress_updater(client, chat_guid, message_id, title, source, duration):
-    start_time = time.time()
+async def live_progress_updater(client, chat_guid, message_id, title, source, duration, base_offset=0):
+    elapsed = float(max(0, base_offset or 0))
+    last_tick = time.monotonic()
+    last_rendered = ""
     try:
         while True:
-            elapsed = time.time() - start_time
+            now_mono = time.monotonic()
+            dt = now_mono - last_tick
+            last_tick = now_mono
+
+            if not getattr(player, "paused", False):
+                elapsed += dt * float(getattr(player, "speed", 1.0) or 1.0)
+
             if duration and elapsed >= duration:
                 final_text = build_progress_text(
                     title, source, duration, duration, status="پایان پخش ✅"
                 )
-                try:
-                    await client.edit_message(chat_guid, message_id, final_text)
-                except Exception:
-                    pass
+                if final_text != last_rendered:
+                    try:
+                        await client.edit_message(chat_guid, message_id, final_text)
+                    except Exception:
+                        pass
                 break
 
-            text = build_progress_text(
-                title, source, elapsed, duration, status="در حال پخش ▶️"
-            )
-            try:
-                await client.edit_message(chat_guid, message_id, text)
-            except Exception:
-                pass
+            status_lbl = "توقف موقت ⏸" if getattr(player, "paused", False) else "در حال پخش ▶️"
+            text = build_progress_text(title, source, elapsed, duration, status=status_lbl)
+            if text != last_rendered:
+                try:
+                    await client.edit_message(chat_guid, message_id, text)
+                    last_rendered = text
+                except Exception:
+                    pass
             await asyncio.sleep(5)
     except asyncio.CancelledError:
-        elapsed = time.time() - start_time
         stopped_text = build_progress_text(
             title, source, elapsed, duration, status="متوقف شد ⏹"
         )
-        try:
-            await client.edit_message(chat_guid, message_id, stopped_text)
-        except Exception:
-            pass
+        if stopped_text != last_rendered:
+            try:
+                await client.edit_message(chat_guid, message_id, stopped_text)
+            except Exception:
+                pass
         raise
 
 async def stop_playback(chat_guid):
@@ -221,7 +248,7 @@ async def restart_with_effects(client, chat_guid, reply):
         elapsed = (time.time() - start_time) if start_time else 0
         seek_sec = max(0, int(base_pos + elapsed))
 
-        fx_file = os.path.join("downloads", "fx_current.mp3")
+        fx_file = os.path.join("downloads", f"fx_{int(time.time() * 1000)}.mp3")
         await asyncio.to_thread(
             apply_audio_effects,
             orig_file,
@@ -231,10 +258,10 @@ async def restart_with_effects(client, chat_guid, reply):
             bass=player.bass,
             treble=player.treble,
             seek_sec=seek_sec,
-            bitrate=f"{getattr(player, 'quality', 256)}k",
+            bitrate=f"{getattr(player, 'quality', 320)}k",
         )
 
-        if not os.path.exists(fx_file):
+        if not os.path.exists(fx_file) or os.path.getsize(fx_file) <= 1024:
             await reply("❌ خطا در اعمال افکت روی فایل صوتی.")
             return False
 
@@ -261,15 +288,26 @@ async def restart_with_effects(client, chat_guid, reply):
         player.position = seek_sec
         player.vc_conn = await client.voice_chat_player(chat_guid, Path(fx_file))
 
+        # حذف فایل‌های fx قدیمی برای جلوگیری از پر شدن حافظه
+        try:
+            for entry in os.scandir("downloads"):
+                if entry.is_file() and entry.name.startswith("fx_") and os.path.abspath(entry.path) != os.path.abspath(fx_file):
+                    try:
+                        os.remove(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
         title = player.current.get("title") or "نامشخص"
         duration = player.current.get("duration") or 0
-        source = "YouTube" if "youtube" in (player.current.get("url") or "") else "SoundCloud"
+        source = player.current.get("source") or ("YouTube" if "youtube" in (player.current.get("url") or "") else "Music")
         msg_id = state.get("msg_id")
 
         new_progress_task = None
         if msg_id:
             new_progress_task = asyncio.create_task(
-                live_progress_updater(client, chat_guid, msg_id, title, source, duration)
+                live_progress_updater(client, chat_guid, msg_id, title, source, duration, base_offset=seek_sec)
             )
 
         ACTIVE_TASKS[chat_guid] = {
@@ -281,19 +319,16 @@ async def restart_with_effects(client, chat_guid, reply):
         return True
 
 
-import json
-import urllib.request
-import urllib.parse
 
 def is_youtube_url(text):
-    return bool(re.search(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", text or "", re.I))
+    return bool(RE_YT_URL.search(text or ""))
 
 def is_spotify_url(text):
-    return bool(re.search(r"https?://open\.spotify\.com/[^\s]+", text or "", re.I))
+    return bool(RE_SP_URL.search(text or ""))
 
 def extract_first_url(text):
-    m = re.search(r"https?://[^\s]+", text or "")
-    return m.group(0).strip() if m else None
+    match = RE_FIRST_URL.search(text or "")
+    return match.group(0).strip() if match else None
 
 def resolve_spotify_title(spotify_url):
     """استخراج نام آهنگ از لینک اسپاتیفای بدون نیاز به API Key"""
@@ -374,9 +409,13 @@ def search_spotify_track(query):
     return None, None
 
 async def play_track_file(client, chat_guid, reply, file_path, title, duration=0, source="Rubika"):
-    """پخش یک فایل صوتی آماده در ویس‌چت با نوار پیشرفت آنلاین"""
+    """پخش یک فایل صوتی آماده در ویس‌چت با نوار پیشرفت آنلاین و مدت‌زمان دقیق"""
     await stop_playback(chat_guid)
-    player.current = {"title": title, "url": "", "duration": duration, "file": str(file_path)}
+    if (not duration or duration <= 0) and file_path and os.path.exists(file_path):
+        duration = await asyncio.to_thread(get_audio_duration, str(file_path))
+    player.position = 0
+    player.paused = False
+    player.current = {"title": title, "url": "", "duration": duration, "file": str(file_path), "source": source}
     if client and file_path and os.path.exists(file_path):
         try:
             player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
@@ -435,6 +474,8 @@ HELP_TEXT = """🎵 پخش و جست‌وجو
 ━━━━━━━━
 ┊سرچ + نام آهنگ
 ┊سرچ یوتیوب + نام آهنگ
+┊سرچ D8 + نام آهنگ
+┊پخش 8D + نام آهنگ
 ┊سرچ موزیک + عبارت
 ┊خواننده + نام خواننده
 ┊پخش + نام آهنگ
@@ -747,6 +788,27 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         lines.append("\nبرای پخش هر مورد، شماره آن را بفرستید.")
         await reply("\n\n".join(lines))
 
+    elif RE_SEARCH_8D.match(t):
+        query = RE_SEARCH_8D.sub("", t).strip()
+        if not query:
+            return await reply("❌ نام آهنگ را بعد از «سرچ D8» بنویسید.")
+
+        await reply(f"🔎 در حال جست‌وجوی 8D برای «{query}»...")
+        try:
+            results = await asyncio.to_thread(search_parssource_music, query, 5, 1)
+            if not results:
+                return await reply(f"❌ نتیجه‌ای برای «{query}» پیدا نشد.")
+
+            player.last_search[user_guid] = results
+            lines = [f"🎧 نتایج جست‌وجوی 8D برای «{query}»:"]
+            for r in results:
+                dur = format_time(r.get("duration") or 0) if r.get("duration") else "--:--"
+                lines.append(f"{r['id']}. {r['title']} ({dur})")
+            lines.append("\nبرای پخش نسخه هشت‌بعدی، شماره نتیجه را بفرستید یا بنویسید:\nپخش 8D " + query)
+            await reply("\n".join(lines))
+        except Exception as e:
+            await reply(f"❌ خطا در سرچ 8D: {e}")
+
     elif t.startswith("سرچ موزیک ") or t.startswith("سرچ ") or t.startswith("خواننده "):
         query = re.sub(r"^(سرچ موزیک|سرچ|خواننده)\s+", "", t).strip()
         results = []
@@ -787,11 +849,15 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             await reply(f"⏳ در حال دانلود و پخش: {item['title']} ...")
             try:
                 src_name = item.get("source") or "YouTube"
-                if src_name == "YouTube" and item.get("url"):
+                if src_name == "Parssource smusic":
+                    search_term = item.get("url") or item.get("title")
+                    track = await asyncio.to_thread(download_8d_audio, search_term)
+                elif src_name == "YouTube" and item.get("url"):
                     search_term = item["url"]
+                    track = await asyncio.to_thread(download_audio, search_term)
                 else:
                     search_term = item.get("title") or item.get("url")
-                track = await asyncio.to_thread(download_audio, search_term)
+                    track = await asyncio.to_thread(download_audio, search_term)
                 player.current = track
                 await play_track_file(
                     client,
@@ -944,6 +1010,26 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در دانلود از یوتیوب: {e}")
 
+    elif RE_PLAY_8D.match(t):
+        query = RE_PLAY_8D.sub("", t).strip()
+        if not query:
+            return await reply("❌ نام آهنگ را بعد از دستور «پخش 8D» بنویسید.")
+        await reply(f"🎧 در حال جست‌وجو و آماده‌سازی نسخه 8D برای «{query}»...")
+        try:
+            track = await asyncio.to_thread(download_8d_audio, query)
+            player.current = track
+            await play_track_file(
+                client,
+                chat_guid,
+                reply,
+                track.get("file"),
+                track.get("title") or f"{query} (8D)",
+                track.get("duration") or 0,
+                source="8D Audio",
+            )
+        except Exception as e:
+            await reply(f"❌ خطا در پخش 8D: {e}")
+
     elif t.startswith("پخش "):
         query = t.replace("پخش ", "", 1).strip()
         try:
@@ -1077,7 +1163,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 await restart_with_effects(client, chat_guid, reply)
             else:
                 await reply(f"🎚 بیس روی {player.bass} تنظیم شد.")
-    elif re.match(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", t, re.I):
+    elif RE_TREBLE.match(t):
         nums = re.findall(r"\d+", t)
         if nums:
             player.treble = max(0, min(100, int(nums[0])))
@@ -1092,8 +1178,8 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         nums = re.findall(r"\d+", t)
         if nums:
             q = int(nums[0])
-            if q not in (128, 192, 320):
-                return await reply("❌ کیفیت مجاز فقط 128، 192 یا 320 است.")
+            if q not in (128, 192, 256, 320):
+                return await reply("❌ کیفیت مجاز فقط 128، 192، 256 یا 320 است.")
             player.quality = q
             if player.current and chat_guid in ACTIVE_TASKS:
                 await reply(f"🎧 در حال تنظیم کیفیت روی {player.quality}kbps ...")
@@ -1101,7 +1187,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             else:
                 await reply(f"🎧 کیفیت خروجی روی {player.quality}kbps تنظیم شد.")
     elif t == "ریست صدا":
-        player.volume, player.speed, player.bass, player.treble, player.quality = 100, 1.0, 0, 0, 192
+        player.volume, player.speed, player.bass, player.treble, player.quality = 100, 1.0, 0, 0, 320
         if player.current and chat_guid in ACTIVE_TASKS:
             await reply("♻️ تنظیمات صدا به حالت پیش‌فرض بازگشت و اعمال شد.")
             await restart_with_effects(client, chat_guid, reply)
@@ -1385,7 +1471,7 @@ if __name__ == "__main__":
             except Exception as e:
                 print(f"⚠️ خطا در polling: {e}", flush=True)
 
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
 
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
