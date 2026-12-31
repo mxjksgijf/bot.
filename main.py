@@ -46,6 +46,7 @@ RE_DIGITS = re.compile(r"\d+")
 RE_FLOAT = re.compile(r"\d+(?:\.\d+)?")
 
 logging.basicConfig(level=logging.INFO)
+print("[Main] Loaded main.py v_fast_45s (direct Spotify + direct Google)", flush=True)
 
 db = Database()
 def is_creator(user_guid):
@@ -113,12 +114,12 @@ def format_time(seconds):
     m, s = divmod(seconds, 60)
     return f"{m:02d}:{s:02d}"
 
-def _make_bar(value, max_val=100, length=8, fill_char="▰", empty_char="▱"):
+def _make_bar(value, max_val=100, length=6, fill_char="▰", empty_char="▱"):
     pct = max(0, min(100, int((value / max_val) * 100))) if max_val > 0 else 0
     filled = max(0, min(length, int(round((pct / 100) * length))))
     return fill_char * filled + empty_char * (length - filled), pct
 
-def _make_timeline(elapsed, duration, length=14):
+def _make_timeline(elapsed, duration, length=10):
     if not duration or duration <= 0:
         return "━" * 2 + "●" + "─" * (length - 3), 0
     ratio = max(0.0, min(1.0, elapsed / duration))
@@ -128,11 +129,11 @@ def _make_timeline(elapsed, duration, length=14):
     return bar, pct
 
 def build_progress_text(title, source, elapsed, duration, status="در حال پخش ▶️", requester="کاربر"):
-    prog_bar, pct = _make_timeline(elapsed, duration, length=14)
+    prog_bar, pct = _make_timeline(elapsed, duration, length=10)
     vol_val = int(getattr(player, "volume", 100))
-    vol_bar, _ = _make_bar(min(vol_val, 100), max_val=100, length=8)
-    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0), max_val=100, length=8)
-    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0), max_val=100, length=8)
+    vol_bar, _ = _make_bar(min(vol_val, 100), max_val=100, length=6)
+    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0), max_val=100, length=6)
+    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0), max_val=100, length=6)
 
     repeat_map = {"off": "خاموش", "track": "آهنگ", "list": "لیست"}
     repeat_fa = repeat_map.get(getattr(player, "repeat", "off"), "خاموش")
@@ -140,28 +141,27 @@ def build_progress_text(title, source, elapsed, duration, status="در حال پ
     speed = getattr(player, "speed", 1.0)
     quality = getattr(player, "quality", 320)
     is_8d = "8d" in str(source).lower() or "(8d)" in str(title).lower()
-    mode_badge = "8D Surround 🎧" if is_8d else "Hi-Fi Stereo 🎵"
+    mode_badge = "8D 🎧" if is_8d else "Hi-Fi 🎵"
     channel = os.getenv("CHANNEL_ID", "").strip()
-    channel_line = f"\n┃ 📢 کانال : {channel}" if channel else ""
+    channel_line = f"\n📢 کانال: {channel}" if channel else ""
 
     dur_label = format_time(duration) if duration and duration > 0 else "LIVE"
     return (
-        f"╭━━━ 🎧 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴 🎧 ━━━╮\n"
-        f"┃ 🎼 {title}\n"
-        f"┣━━━━━━━━━━━━━━━━━━━━━━━┫\n"
-        f"┃ ◉ وضعیت : {status}\n"
-        f"┃ ◉ منبع : {source} • {mode_badge}\n"
-        f"┃ ◉ کیفیت : {quality}kbps • 48kHz • {speed}x\n"
-        f"┃ ◉ صف : {queue_len} آهنگ  |  تکرار : {repeat_fa}\n"
-        f"┣━━━━ 🎚 اکولایزر صدا ━━━━┫\n"
-        f"┃ 🔊 ولوم  : {vol_bar} {vol_val}%\n"
-        f"┃ 🥁 بیس   : {bass_bar} {bass_pct}%\n"
-        f"┃ ✨ تریبل : {treble_bar} {treble_pct}%\n"
-        f"┣━━━━━━━━━━━━━━━━━━━━━━━┫\n"
-        f"┃ {format_time(elapsed)} {prog_bar} {dur_label}\n"
-        f"┃        ⇄  ◃◃  ||  ▹▹  ↻  ({pct}%)"
-        f"{channel_line}\n"
-        f"╰━━━━━━━━━━━━━━━━━━━━━━━╯"
+        f"🎧 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"🎼 {title}\n"
+        f"◉ وضعیت: {status}\n"
+        f"◉ منبع: {source} • {mode_badge}\n"
+        f"◉ کیفیت: {quality}k • 48kHz • {speed}x\n"
+        f"◉ صف: {queue_len} | تکرار: {repeat_fa}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"🔊 ولوم: {vol_bar} {vol_val}%\n"
+        f"🥁 بیس: {bass_bar} {bass_pct}%\n"
+        f"✨ تریبل: {treble_bar} {treble_pct}%\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"{format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)\n"
+        f"⇄  ◃◃  ||  ▹▹  ↻"
+        f"{channel_line}"
     )
 
 async def live_progress_updater(client, chat_guid, message_id, title, source, duration, base_offset=0):
