@@ -1309,9 +1309,22 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     return output_file
 
-# ---------------- 8D Audio API (Parssource smusic + audio-8D) & FFmpeg Fallback ----------------
+# ---------------- 8D Audio API (Parssource smusic + audio-8D) & Fast FFmpeg Fallback ----------------
 PARSSOURCE_SMUSIC_API = os.getenv("PARSSOURCE_SMUSIC_API", "https://apis.parssource.ir/smusic/").strip()
 PARSSOURCE_8D_API = os.getenv("PARSSOURCE_8D_API", "https://apis.parssource.ir/audio-8D/").strip()
+PARSSOURCE_TIMEOUT = float(os.getenv("PARSSOURCE_TIMEOUT", "8") or 8)
+_PARSSOURCE_COOLDOWN_SEC = 300
+_PARSSOURCE_DOWN_UNTIL = 0.0
+
+
+def _parssource_available():
+    return time.time() >= _PARSSOURCE_DOWN_UNTIL
+
+
+def _mark_parssource_down(reason=""):
+    global _PARSSOURCE_DOWN_UNTIL
+    _PARSSOURCE_DOWN_UNTIL = time.time() + _PARSSOURCE_COOLDOWN_SEC
+    print(f"[Parssource] Marked unavailable for {_PARSSOURCE_COOLDOWN_SEC}s ({reason})", flush=True)
 
 
 def _extract_parssource_track_link(item):
@@ -1341,7 +1354,6 @@ def _extract_parssource_track_link(item):
                 if isinstance(qv, str) and qv.startswith(("http://", "https://")):
                     return qv
         elif isinstance(v, list):
-            # اولویت با 320
             for q_item in v:
                 if isinstance(q_item, dict):
                     q_txt = str(q_item.get("quality") or q_item.get("label") or "")
@@ -1357,13 +1369,19 @@ def _extract_parssource_track_link(item):
 
 
 def search_parssource_music(query, limit=5, page=1):
-    """جست‌وجوی آهنگ با وب‌سرویس apis.parssource.ir/smusic/."""
+    """جست‌وجوی آهنگ با وب‌سرویس apis.parssource.ir/smusic/ با تایم‌اوت سریع."""
+    if not _parssource_available():
+        raise RuntimeError("Parssource temporarily skipped (cooldown after timeout)")
     q_enc = urllib.parse.quote((query or "").strip(), safe="")
     if not q_enc:
         return []
     ep = f"{PARSSOURCE_SMUSIC_API}?q={q_enc}&limit={int(limit)}&page={int(page)}"
     print(f"[Parssource smusic] Calling {ep}", flush=True)
-    data = _http_get_json(ep, timeout=25, retries=2)
+    try:
+        data = _http_get_json(ep, timeout=PARSSOURCE_TIMEOUT, retries=1)
+    except Exception as e:
+        _mark_parssource_down(str(e))
+        raise
 
     items = []
     if isinstance(data, list):
@@ -1399,20 +1417,66 @@ def search_parssource_music(query, limit=5, page=1):
                 "url": dl_url,
                 "duration": int(item.get("duration") or 0),
                 "source": "Parssource smusic",
+                "is_8d": True,
                 "preview": dl_url if ".mp3" in dl_url.lower() else "",
             })
     print(f"[Parssource smusic] Found {len(results)} result(s)", flush=True)
     return results
 
 
+def search_8d_music(query, limit=5, page=1):
+    """جست‌وجوی مخصوص 8D: اول Parssource smusic و در صورت تایم‌اوت Fallback خودکار به GFw / Deezer / iTunes / YouTube."""
+    target = (query or "").strip()
+    if not target:
+        return []
+
+    # اولویت ۱: وب‌سرویس Parssource smusic
+    try:
+        results = search_parssource_music(target, limit=limit, page=page)
+        if results:
+            return results
+    except Exception as e:
+        print(f"[8D Search] Parssource failed ({e}). Switching to fallback search...", flush=True)
+
+    # اولویت ۲: GFw Music Search
+    if _get_gfw_music_search_key():
+        try:
+            gfw_res = search_gfw_music(target, max_results=limit)
+            if gfw_res:
+                for item in gfw_res:
+                    item["is_8d"] = True
+                return gfw_res
+        except Exception as e:
+            print(f"[8D Search] GFw Search fallback error: {e}", flush=True)
+
+    # اولویت ۳: Deezer -> iTunes -> YouTube
+    for fn in (search_deezer_music, search_itunes_music, search_youtube_music):
+        try:
+            res = fn(target, max_results=limit)
+            if res:
+                for item in res:
+                    item["is_8d"] = True
+                return res
+        except Exception as e:
+            print(f"[8D Search] Fallback {fn.__name__} error: {e}", flush=True)
+
+    return []
+
+
 def convert_url_to_8d_api(audio_url, dest_mp3=None):
     """تبدیل لینک مستقیم فایل صوتی به 8D از طریق وب‌سرویس apis.parssource.ir/audio-8D/."""
+    if not _parssource_available():
+        raise RuntimeError("Parssource temporarily skipped (cooldown after timeout)")
     if not audio_url or not str(audio_url).startswith(("http://", "https://")):
         raise RuntimeError("لینک مستقیم فایل صوتی برای تبدیل به 8D معتبر نیست.")
 
     ep = f"{PARSSOURCE_8D_API}?url={urllib.parse.quote(str(audio_url), safe='')}"
     print(f"[8D API] Calling {ep}", flush=True)
-    data = _http_get_json(ep, timeout=60, retries=2)
+    try:
+        data = _http_get_json(ep, timeout=max(15, int(PARSSOURCE_TIMEOUT * 2)), retries=1)
+    except Exception as e:
+        _mark_parssource_down(str(e))
+        raise
     dl_url = _extract_media_url(data)
     if not dl_url:
         raise RuntimeError(f"وب‌سرویس 8D لینک دانلود برنگرداند: {str(data)[:220]}")
@@ -1421,7 +1485,7 @@ def convert_url_to_8d_api(audio_url, dest_mp3=None):
     raw_file = os.path.join("downloads", f"8d_raw_{safe_id}.mp3")
     out_mp3 = dest_mp3 or os.path.join("downloads", f"8d_{safe_id}.mp3")
 
-    if _download_binary(dl_url, raw_file, timeout=90, retries=2):
+    if _download_binary(dl_url, raw_file, timeout=60, retries=2):
         mp3_path = convert_video_to_mp3(raw_file, out_mp3)
         if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
             try:
@@ -1467,7 +1531,7 @@ def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
 
 
 def download_8d_audio(query_or_url, out_path=None):
-    """جست‌وجو با Parssource smusic و تبدیل به 8D (با Fallback به audio_engine و FFmpeg)."""
+    """جست‌وجو با Parssource smusic و تبدیل به 8D (با Fallback سریع به GFw Music و FFmpeg 8D)."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک برای پخش 8D خالی است.")
@@ -1477,22 +1541,23 @@ def download_8d_audio(query_or_url, out_path=None):
     title = target
     duration = 0
 
-    # اولویت ۱: سرچ در وب‌سرویس apis.parssource.ir/smusic/ (اگر لینک مستقیم نیست)
+    # اولویت ۱: سرچ در وب‌سرویس apis.parssource.ir/smusic/ (اگر در دسترس باشد و لینک مستقیم نیست)
     if not target.startswith(("http://", "https://")):
-        try:
-            sm_results = search_parssource_music(target, limit=3, page=1)
-            if sm_results:
-                first = sm_results[0]
-                src_url = first.get("url") or ""
-                title = first.get("title") or target
-                duration = int(first.get("duration") or 0)
-        except Exception as e:
-            print(f"[Parssource smusic Fallback] Search failed ({e}). Falling back to download_audio...", flush=True)
+        if _parssource_available():
+            try:
+                sm_results = search_parssource_music(target, limit=3, page=1)
+                if sm_results:
+                    first = sm_results[0]
+                    src_url = first.get("url") or ""
+                    title = first.get("title") or target
+                    duration = int(first.get("duration") or 0)
+            except Exception as e:
+                print(f"[Parssource smusic Fallback] Search failed ({e}). Falling back to download_audio...", flush=True)
     else:
         src_url = target
 
-    # تبدیل مستقیم با وب‌سرویس audio-8D روی لینک به‌دست‌آمده
-    if src_url.startswith(("http://", "https://")) and (
+    # تبدیل مستقیم با وب‌سرویس audio-8D روی لینک به‌دست‌آمده (اگر parssource در دسترس است)
+    if _parssource_available() and src_url.startswith(("http://", "https://")) and (
         ".mp3" in src_url.lower()
         or "parssource" in src_url.lower()
         or "api.gfwdev.ir/music/download/" in src_url.lower()
@@ -1510,8 +1575,10 @@ def download_8d_audio(query_or_url, out_path=None):
         except Exception as e:
             print(f"[8D API Fallback] Failed ({e}). Trying local download + FFmpeg 8D...", flush=True)
 
-    # اگر تبدیل مستقیم API جواب نداد، اول خود لینک smusic را دانلود کن و با FFmpeg به 8D تبدیل کن
-    if src_url.startswith(("http://", "https://")) and ".mp3" in src_url.lower():
+    # اگر تبدیل مستقیم API جواب نداد، اول خود لینک مستقیم MP3 را دانلود کن و با FFmpeg به 8D تبدیل کن
+    if src_url.startswith(("http://", "https://")) and (
+        ".mp3" in src_url.lower() or "api.gfwdev.ir/music/download/" in src_url.lower()
+    ):
         try:
             safe_id = abs(hash(src_url)) % 10000000
             raw_file = os.path.join("downloads", f"sm_raw_{safe_id}.mp3")
@@ -1524,7 +1591,7 @@ def download_8d_audio(query_or_url, out_path=None):
                     except OSError:
                         pass
                 cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_8d])
-                print(f"[8D FFmpeg (smusic) OK] {title} -> {mp3_8d}", flush=True)
+                print(f"[8D FFmpeg (direct) OK] {title} -> {mp3_8d}", flush=True)
                 return {
                     "title": f"{title} (8D)",
                     "file": mp3_8d,
@@ -1532,7 +1599,7 @@ def download_8d_audio(query_or_url, out_path=None):
                     "duration": duration or get_audio_duration(mp3_8d),
                 }
         except Exception as e:
-            print(f"[smusic Download Fallback] Failed ({e}). Using download_audio...", flush=True)
+            print(f"[Direct Download Fallback] Failed ({e}). Using download_audio...", flush=True)
 
     # اولویت ۲ (Fallback کامل): دانلود با download_audio و تبدیل به 8D با FFmpeg
     track = download_audio(target, out_path=out_path)
