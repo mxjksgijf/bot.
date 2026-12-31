@@ -869,9 +869,9 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                     play_source = "8D Audio"
                 elif src_name == "YouTube" and item_url:
                     search_term = item_url
-                    track = await asyncio.to_thread(download_audio, search_term)
+                    track = await asyncio.to_thread(download_audio, search_term, None, item.get("title"))
                     display_title = item.get("title") or track.get("title") or search_term
-                    play_source = src_name
+                    play_source = track.get("source") or src_name
                 else:
                     search_term = item.get("title") or item_url
                     track = await asyncio.to_thread(download_audio, search_term)
@@ -941,7 +941,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                     await reply("⏳ در حال دانلود از لینک یوتیوب ...")
                     track = await asyncio.to_thread(download_audio, url)
                     player.current = track
-                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source="YouTube")
+                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source=track.get("source") or "YouTube")
                     return
                 else:
                     await reply(f"⏳ در حال جست‌وجو و دانلود: {rtext}")
@@ -1002,20 +1002,26 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             yt_url = url
             yt_title = "YouTube"
             yt_dur = 0
-            await reply("⏳ در حال دانلود از لینک یوتیوب (GFw API) ...")
+            fb_query = None
+            await reply("⏳ در حال دانلود از لینک یوتیوب ...")
         else:
             await reply(f"🔎 در حال جست‌وجو در یوتیوب برای «{query}» ...")
             results = await asyncio.to_thread(search_youtube_music, query, 1)
             if not results:
-                await reply(f"❌ نتیجه‌ای در یوتیوب برای «{query}» پیدا نشد.")
-                return
-            first = results[0]
-            yt_url = first.get("url")
-            yt_title = first.get("title") or query
-            yt_dur = first.get("duration") or 0
-            await reply(f"⏳ پیدا شد: {yt_title}\nدر حال دانلود از یوتیوب و پخش ...")
+                await reply(f"ℹ️ نتیجه‌ای مستقیم در یوتیوب پیدا نشد؛ در حال دانلود «{query}» از منبع جایگزین ...")
+                yt_url = query
+                yt_title = query
+                yt_dur = 0
+                fb_query = query
+            else:
+                first = results[0]
+                yt_url = first.get("url")
+                yt_title = first.get("title") or query
+                yt_dur = first.get("duration") or 0
+                fb_query = query
+                await reply(f"⏳ پیدا شد: {yt_title}\nدر حال دانلود از یوتیوب و پخش ...")
         try:
-            track = await asyncio.to_thread(download_audio, yt_url)
+            track = await asyncio.to_thread(download_audio, yt_url, None, fb_query)
             player.current = track
             await play_track_file(
                 client,
@@ -1024,7 +1030,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 track.get("file"),
                 track.get("title") or yt_title,
                 track.get("duration") or yt_dur,
-                source="YouTube (GFw)",
+                source=track.get("source") or "YouTube",
             )
         except Exception as e:
             await reply(f"❌ خطا در دانلود از یوتیوب: {e}")
@@ -1067,7 +1073,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 await reply("⏳ در حال دانلود از لینک یوتیوب ...")
                 track = await asyncio.to_thread(download_audio, url)
                 player.current = track
-                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source="YouTube")
+                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source=track.get("source") or "YouTube")
             else:
                 await reply(f"⏳ در حال جست‌وجو و دانلود: {query}")
                 track = await asyncio.to_thread(download_audio, query)
