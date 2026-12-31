@@ -22,14 +22,20 @@ from audio_engine import (
     download_audio,
     download_8d_audio,
     download_from_google_result,
-    download_via_gfw_spotify,
+    download_first_from_google_results,
+    download_spotify_audio,
+    resolve_spotify_metadata,
     apply_audio_effects,
     get_audio_duration,
 )
 
 # پیش‌کامپایل الگوهای پرتکرار برای سرعت بالاتر در پردازش پیام‌ها
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
-RE_SP_URL = re.compile(r"https?://open\.spotify\.com/[^\s]+", re.I)
+RE_SP_URL = re.compile(r"https?://(?:open\.spotify\.com|spotify\.link)/[^\s]+", re.I)
+RE_PLAY_SPOTIFY = re.compile(
+    r"^(?:پخش\s+از\s+اسپاتیفای|پخش\s+از\s+استیفایی|پخش\s+از\s+استفایی|پخش\s+اسپاتیفای|پخش\s+استیفایی|پخش\s+استفایی|دانلود\s+از\s+اسپاتیفای|دانلود\s+از\s+استیفایی|دانلود\s+اسپاتیفای|دانلود\s+استیفایی|اسپاتیفای|استیفایی|استفایی)\s+",
+    re.I,
+)
 RE_FIRST_URL = re.compile(r"https?://[^\s]+")
 RE_SEARCH_8D = re.compile(r"^(?:سرچ\s+(?:d8|8d)|(?:d8|8d)\s+سرچ)\s+", re.I)
 RE_SEARCH_GOOGLE = re.compile(r"^(?:سرچ\s+گوگل|گوگل\s+سرچ|جستجو\s+گوگل|جست‌وجو\s+گوگل)\s+", re.I)
@@ -966,14 +972,10 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             if rtext:
                 url = extract_first_url(rtext)
                 if url and is_spotify_url(url):
-                    await reply("⏳ در حال استخراج نام آهنگ از اسپاتیفای ...")
-                    sp_title = await asyncio.to_thread(resolve_spotify_title, url)
-                    if not sp_title:
-                        await reply("❌ نتوانستم نام آهنگ را از لینک اسپاتیفای بخوانم.")
-                        return
-                    track = await asyncio.to_thread(download_audio, sp_title)
+                    await reply("🎧 در حال دریافت و دانلود آهنگ از اسپاتیفای ...")
+                    track = await asyncio.to_thread(download_spotify_audio, url)
                     player.current = track
-                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or sp_title, track.get("duration") or 0, source="Spotify")
+                    await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "Spotify", track.get("duration") or 0, source="Spotify")
                     return
                 elif url and is_youtube_url(url):
                     await reply("⏳ در حال دانلود از لینک یوتیوب ...")
@@ -993,26 +995,13 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در پخش با ریپلای: {e}")
 
-    elif (
-        t.startswith("پخش از اسپاتیفای ")
-        or t.startswith("پخش از استیفایی ")
-        or t.startswith("پخش استفایی ")
-        or t.startswith("پخش استیفایی ")
-        or t.startswith("اسپاتیفای ")
-        or t.startswith("استفایی ")
-    ):
-        query = re.sub(
-            r"^(پخش از اسپاتیفای|پخش از استیفایی|پخش استفایی|پخش استیفایی|اسپاتیفای|استفایی)\s+",
-            "",
-            t,
-        ).strip()
+    elif RE_PLAY_SPOTIFY.match(t):
+        query = RE_PLAY_SPOTIFY.sub("", t).strip()
         if not query:
-            await reply("❌ نام آهنگ را بعد از دستور بنویسید.")
-            return
-        await reply(f"🔎 در حال جست‌وجو و دانلود از اسپاتیفای (GFw API): {query} ...")
+            return await reply("❌ نام آهنگ یا لینک اسپاتیفای را بعد از دستور بنویسید.")
+        await reply(f"🎧 در حال جست‌وجو و دانلود مستقیم از اسپاتیفای: «{query}» ...")
         try:
-            # فقط استفاده مستقیم از وب‌سرویس GFw Spotify API (بدون رفتن سراغ یوتیوب)
-            track = await asyncio.to_thread(download_via_gfw_spotify, query)
+            track = await asyncio.to_thread(download_spotify_audio, query)
             player.current = track
             await play_track_file(
                 client,
@@ -1021,10 +1010,10 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 track.get("file"),
                 track.get("title") or query,
                 track.get("duration") or 0,
-                source="Spotify (GFw)",
+                source="Spotify",
             )
         except Exception as e:
-            await reply(f"❌ خطا در وب‌سرویس اسپاتیفای (GFw): {e}")
+            await reply(f"❌ خطا در دانلود از اسپاتیفای: {e}")
 
     elif (
         t.startswith("پخش از یوتیوب ")
@@ -1080,29 +1069,22 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         url = extract_first_url(query)
         try:
             if url:
-                await reply("🌐 در حال بررسی و دانلود مستقیم از لینک گوگل ...")
+                await reply("🌐 در حال بررسی و دانلود مستقیم از لینک ...")
                 track = await asyncio.to_thread(download_from_google_result, url, "", query)
                 display_title = track.get("title") or query
             else:
-                await reply(f"🌐 در حال جست‌وجو در گوگل برای «{query}» ...")
-                results = await asyncio.to_thread(search_google_web_music, query, 3)
+                await reply(f"🌐 در حال جست‌وجوی مستقیم در گوگل برای «{query}» ...")
+                results = await asyncio.to_thread(search_google_web_music, query, 5)
                 if not results:
-                    await reply(f"ℹ️ نتیجه‌ای در گوگل پیدا نشد؛ در حال دانلود «{query}» از منبع جایگزین ...")
-                    track = await asyncio.to_thread(download_audio, query)
-                    display_title = track.get("title") or query
-                else:
-                    player.last_search[user_guid] = results
-                    first = results[0]
-                    domain = urllib.parse.urlparse(first.get("url") or "").netloc.replace("www.", "")
-                    dom_tag = f" ({domain})" if domain else ""
-                    await reply(f"⏳ پیدا شد: {first['title']}{dom_tag}\nدر حال دانلود و پخش ...")
-                    track = await asyncio.to_thread(
-                        download_from_google_result,
-                        first.get("url") or "",
-                        first.get("title") or "",
-                        query,
-                    )
-                    display_title = track.get("title") or first.get("title") or query
+                    return await reply(f"❌ نتیجه‌ای در گوگل برای «{query}» پیدا نشد.")
+
+                player.last_search[user_guid] = results
+                first = results[0]
+                domain = urllib.parse.urlparse(first.get("url") or "").netloc.replace("www.", "")
+                dom_tag = f" ({domain})" if domain else ""
+                await reply(f"⏳ پیدا شد در گوگل: {first['title']}{dom_tag}\nدر حال استخراج و دانلود مستقیم MP3 ...")
+                track = await asyncio.to_thread(download_first_from_google_results, results, query)
+                display_title = track.get("title") or first.get("title") or query
 
             player.current = track
             await play_track_file(
@@ -1142,15 +1124,10 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         try:
             url = extract_first_url(query)
             if url and is_spotify_url(url):
-                await reply("⏳ در حال استخراج نام آهنگ از لینک اسپاتیفای ...")
-                sp_title = await asyncio.to_thread(resolve_spotify_title, url)
-                if not sp_title:
-                    await reply("❌ نتوانستم نام آهنگ را از لینک اسپاتیفای استخراج کنم.")
-                    return
-                await reply(f"⏳ در حال دانلود: {sp_title}")
-                track = await asyncio.to_thread(download_audio, sp_title)
+                await reply("🎧 در حال دریافت و دانلود مستقیم از لینک اسپاتیفای ...")
+                track = await asyncio.to_thread(download_spotify_audio, url)
                 player.current = track
-                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or sp_title, track.get("duration") or 0, source="Spotify")
+                await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "Spotify", track.get("duration") or 0, source="Spotify")
             elif url and is_youtube_url(url):
                 await reply("⏳ در حال دانلود از لینک یوتیوب ...")
                 track = await asyncio.to_thread(download_audio, url)
