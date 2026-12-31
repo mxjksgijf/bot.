@@ -53,7 +53,7 @@ class PlayerState:
         self.speed = 1.0
         self.bass = 0
         self.treble = 0
-        self.quality = 192
+        self.quality = 256
         self.position = 0
         self.voice_chat_id = None
         self.vc_conn = None
@@ -68,6 +68,8 @@ import asyncio
 SEND_AUDIO_FILE = {}  # {chat_guid: True/False}
 # ذخیره تسک‌های فعال برای هر گروه (پلیر + نوار پیشرفت آنلاین)
 ACTIVE_TASKS = {}  # {chat_guid: {"player": ..., "progress_task": ..., "msg_id": ...}}
+# قفل جلوگیری از تداخل و خش‌خش هنگام اعمال همزمان افکت‌های صوتی
+FX_LOCK = asyncio.Lock()
 
 def format_time(seconds):
     seconds = max(0, int(seconds or 0))
@@ -204,78 +206,79 @@ async def stop_playback(chat_guid):
     return True
 
 async def restart_with_effects(client, chat_guid, reply):
-    """اعمال واقعی ولوم، سرعت، بیس و تریبل روی آهنگ در حال پخش"""
-    if not player.current or not player.current.get("file"):
-        return False
+    """اعمال واقعی ولوم، سرعت، بیس و تریبل روی آهنگ در حال پخش با قفل FX_LOCK"""
+    async with FX_LOCK:
+        if not player.current or not player.current.get("file"):
+            return False
 
-    orig_file = player.current["file"]
-    if not os.path.exists(orig_file) or not client or not chat_guid:
-        return False
+        orig_file = player.current["file"]
+        if not os.path.exists(orig_file) or not client or not chat_guid:
+            return False
 
-    state = ACTIVE_TASKS.get(chat_guid, {})
-    start_time = state.get("start_time")
-    base_pos = player.position or 0
-    elapsed = (time.time() - start_time) if start_time else 0
-    seek_sec = max(0, int(base_pos + elapsed))
+        state = ACTIVE_TASKS.get(chat_guid, {})
+        start_time = state.get("start_time")
+        base_pos = player.position or 0
+        elapsed = (time.time() - start_time) if start_time else 0
+        seek_sec = max(0, int(base_pos + elapsed))
 
-    fx_file = os.path.join("downloads", "fx_current.mp3")
-    await asyncio.to_thread(
-        apply_audio_effects,
-        orig_file,
-        fx_file,
-        volume=player.volume,
-        speed=player.speed,
-        bass=player.bass,
-        treble=player.treble,
-        seek_sec=seek_sec,
-        bitrate=f"{getattr(player, 'quality', 192)}k",
-    )
-
-    if not os.path.exists(fx_file):
-        await reply("❌ خطا در اعمال افکت روی فایل صوتی.")
-        return False
-
-    old_task = state.get("progress_task")
-    if old_task and not old_task.done():
-        old_task.cancel()
-        try:
-            await old_task
-        except asyncio.CancelledError:
-            pass
-
-    vc_conn = state.get("player") or getattr(player, "vc_conn", None)
-    if vc_conn:
-        for method_name in ("stop", "leave", "close", "disconnect"):
-            method = getattr(vc_conn, method_name, None)
-            if callable(method):
-                try:
-                    res = method()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception:
-                    pass
-
-    player.position = seek_sec
-    player.vc_conn = await client.voice_chat_player(chat_guid, Path(fx_file))
-
-    title = player.current.get("title") or "نامشخص"
-    duration = player.current.get("duration") or 0
-    source = "YouTube" if "youtube" in (player.current.get("url") or "") else "SoundCloud"
-    msg_id = state.get("msg_id")
-
-    new_progress_task = None
-    if msg_id:
-        new_progress_task = asyncio.create_task(
-            live_progress_updater(client, chat_guid, msg_id, title, source, duration)
+        fx_file = os.path.join("downloads", "fx_current.mp3")
+        await asyncio.to_thread(
+            apply_audio_effects,
+            orig_file,
+            fx_file,
+            volume=player.volume,
+            speed=player.speed,
+            bass=player.bass,
+            treble=player.treble,
+            seek_sec=seek_sec,
+            bitrate=f"{getattr(player, 'quality', 256)}k",
         )
 
-    ACTIVE_TASKS[chat_guid] = {
-        "player": player.vc_conn,
-        "progress_task": new_progress_task,
-        "msg_id": msg_id,
-        "start_time": time.time(),
-    }
-    return True
+        if not os.path.exists(fx_file):
+            await reply("❌ خطا در اعمال افکت روی فایل صوتی.")
+            return False
+
+        old_task = state.get("progress_task")
+        if old_task and not old_task.done():
+            old_task.cancel()
+            try:
+                await old_task
+            except asyncio.CancelledError:
+                pass
+
+        vc_conn = state.get("player") or getattr(player, "vc_conn", None)
+        if vc_conn:
+            for method_name in ("stop", "leave", "close", "disconnect"):
+                method = getattr(vc_conn, method_name, None)
+                if callable(method):
+                    try:
+                        res = method()
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
+
+        player.position = seek_sec
+        player.vc_conn = await client.voice_chat_player(chat_guid, Path(fx_file))
+
+        title = player.current.get("title") or "نامشخص"
+        duration = player.current.get("duration") or 0
+        source = "YouTube" if "youtube" in (player.current.get("url") or "") else "SoundCloud"
+        msg_id = state.get("msg_id")
+
+        new_progress_task = None
+        if msg_id:
+            new_progress_task = asyncio.create_task(
+                live_progress_updater(client, chat_guid, msg_id, title, source, duration)
+            )
+
+        ACTIVE_TASKS[chat_guid] = {
+            "player": player.vc_conn,
+            "progress_task": new_progress_task,
+            "msg_id": msg_id,
+            "start_time": time.time(),
+        }
+        return True
 
 
 import json
