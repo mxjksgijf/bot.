@@ -819,15 +819,12 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     raise RuntimeError("دانلود فایل صوتی از لینک دریافتی GFw YouTube ناموفق بود.")
 
 def download_via_cobalt(youtube_url, out_path=None):
-    """Fallback دانلود صوتی از یوتیوب با Cobalt API."""
-    env_url = os.getenv("COBALT_API_URL", "").strip().rstrip("/")
-    instances = []
-    if env_url:
-        instances.append(env_url)
-    for pub in ("https://api.cobalt.tools",):
-        if pub not in instances:
-            instances.append(pub)
+    """دانلود صوتی از یوتیوب فقط از طریق سرور اختصاصی Cobalt روی Railway."""
+    base = os.getenv("COBALT_API_URL", "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("متغیر محیطی COBALT_API_URL در Railway تنظیم نشده است.")
 
+    api_url = base if base.endswith("/") else f"{base}/"
     payload = json.dumps({
         "url": youtube_url,
         "downloadMode": "audio",
@@ -835,53 +832,53 @@ def download_via_cobalt(youtube_url, out_path=None):
         "audioBitrate": "128",
     }).encode("utf-8")
 
-    last_err = None
-    for base in instances:
-        api_url = base if base.endswith("/") else f"{base}/"
+    try:
+        print(f"[Cobalt] Trying {api_url} for {youtube_url}...", flush=True)
+        req = urllib.request.Request(
+            api_url,
+            data=payload,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        status = data.get("status")
+        dl_url = data.get("url")
+        if status in ("tunnel", "redirect") and dl_url:
+            vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
+            vid_id = vid_id_match.group(1) if vid_id_match else "cobalt_music"
+            dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+
+            dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(dl_req, timeout=60) as dl_resp, open(dest_mp3, "wb") as out_f:
+                out_f.write(dl_resp.read())
+
+            if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 1024:
+                title = data.get("filename") or vid_id
+                print(f"[Cobalt] Download OK: {dest_mp3} ({os.path.getsize(dest_mp3)} bytes)", flush=True)
+                return {
+                    "title": title,
+                    "file": dest_mp3,
+                    "url": youtube_url,
+                    "duration": 0,
+                }
+        raise RuntimeError(f"Cobalt status={status}: {data}")
+    except urllib.error.HTTPError as e:
+        err_body = ""
         try:
-            print(f"[Cobalt] Trying {api_url} for {youtube_url}...", flush=True)
-            req = urllib.request.Request(
-                api_url,
-                data=payload,
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                    "User-Agent": "Mozilla/5.0",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-            status = data.get("status")
-            dl_url = data.get("url")
-            if status in ("tunnel", "redirect") and dl_url:
-                vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
-                vid_id = vid_id_match.group(1) if vid_id_match else "cobalt_music"
-                dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
-
-                dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(dl_req, timeout=60) as dl_resp, open(dest_mp3, "wb") as out_f:
-                    out_f.write(dl_resp.read())
-
-                if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 1024:
-                    title = data.get("filename") or vid_id
-                    print(f"[Cobalt] Download OK: {dest_mp3} ({os.path.getsize(dest_mp3)} bytes)", flush=True)
-                    return {
-                        "title": title,
-                        "file": dest_mp3,
-                        "url": youtube_url,
-                        "duration": 0,
-                    }
-            else:
-                last_err = RuntimeError(f"Cobalt status={status}: {data}")
-                print(f"[Cobalt] Unexpected response from {base}: {last_err}", flush=True)
-        except Exception as e:
-            last_err = e
-            print(f"[Cobalt] Failed on {base}: {e}", flush=True)
-
-    raise last_err or RuntimeError("دانلود از طریق Cobalt API ناموفق بود.")
-
+            err_body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        print(f"[Cobalt] HTTP ERROR {e.code} on {base} | BODY: {err_body}", flush=True)
+        raise RuntimeError(f"Cobalt HTTP {e.code}: {err_body}")
+    except Exception as e:
+        print(f"[Cobalt] Failed on {base}: {e}", flush=True)
+        raise
 
 def download_via_pytubefix(query_or_url, out_path=None):
     """دانلود صوتی از یوتیوب با کتابخانه pytubefix (جایگزین yt-dlp)."""
@@ -1001,38 +998,144 @@ def download_via_gfw_music(query_or_url, out_path=None):
     raise RuntimeError("دانلود فایل MP3 از لینک GFw Music ناموفق بود.")
 
 
+
+# ---------------- One-API YouTube v2 ----------------
+ONE_API_YT_BASE = os.getenv("ONE_API_YT_BASE", "https://api-2.one-api.ir/youtube/v2").strip().rstrip("/")
+
+
+def _get_one_api_token():
+    return (
+        os.getenv("ONE_API_TOKEN")
+        or os.getenv("ONEAPI_TOKEN")
+        or ""
+    ).strip()
+
+
+def _extract_one_api_audio_format(obj):
+    """جست‌وجوی هوشمند شناسه فرمت صوتی یا لینک دانلود مستقیم در پاسخ JSON وان سرویس."""
+    # ۱) اگر لینک صوتی مستقیم در پاسخ هست، اول همان را بردار
+    direct = _extract_media_url(obj)
+    if direct and any(ext in direct.lower() for ext in (".mp3", ".m4a", ".opus", ".webm", "audio")):
+        return None, direct
+
+    # ۲) جست‌وجوی بازگشتی لیست فرمت‌ها برای پیدا کردن بهترین فرمت audio/mp3/m4a
+    candidates = []
+
+    def _walk(node):
+        if isinstance(node, dict):
+            fmt_id = node.get("id") or node.get("format_id") or node.get("file_id")
+            mime = str(node.get("mimeType") or node.get("mime") or node.get("type") or "").lower()
+            ext = str(node.get("ext") or node.get("format") or node.get("extension") or "").lower()
+            quality = str(node.get("quality") or node.get("bitrate") or node.get("abr") or "").lower()
+            if fmt_id and (
+                "audio" in mime
+                or ext in ("m4a", "mp3", "opus", "ogg", "wav", "webm")
+                or "kbps" in quality
+            ):
+                is_audio_only = ("audio" in mime) or ("video" not in mime and ext in ("mp3", "m4a", "opus", "ogg"))
+                m_num = re.search(r"(\d+)", quality)
+                abr = int(m_num.group(1)) if m_num else 0
+                score = (1000 if is_audio_only else 0) + (100 if ext in ("m4a", "mp3") else 0) + abr
+                candidates.append((score, str(fmt_id), node.get("url") or node.get("download_url") or ""))
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_id, best_url = candidates[0]
+        return best_id, best_url
+    return None, direct
+
+
+def download_via_one_api(youtube_url, out_path=None):
+    """دانلود صوتی از یوتیوب با وب‌سرویس One-API v2."""
+    token = _get_one_api_token()
+    if not token:
+        raise RuntimeError("متغیر محیطی ONE_API_TOKEN در Railway تنظیم نشده است.")
+
+    vid_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", youtube_url)
+    if not vid_match:
+        raise RuntimeError(f"شناسه ویدیوی یوتیوب از لینک استخراج نشد: {youtube_url}")
+    vid_id = vid_match.group(1)
+
+    headers = {
+        "one-api-token": token,
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+
+    full_ep = f"{ONE_API_YT_BASE}/video/{vid_id}/full"
+    print(f"[One-API] Calling {full_ep}", flush=True)
+    data = _http_get_json(full_ep, headers=headers, timeout=35)
+
+    title = vid_id
+    duration = 0
+    res_obj = data.get("result") if isinstance(data, dict) and isinstance(data.get("result"), dict) else data
+    if isinstance(res_obj, dict):
+        title = res_obj.get("title") or res_obj.get("name") or title
+        try:
+            duration = int(res_obj.get("duration") or res_obj.get("lengthSeconds") or 0)
+        except Exception:
+            duration = 0
+
+    fmt_id, dl_url = _extract_one_api_audio_format(data)
+
+    # مرحله ۲: اگر لینک مستقیم نبود و شناسه فایل/فرمت داشتیم، /files/download/{id} را صدا بزن
+    if not dl_url and fmt_id:
+        dl_ep = f"{ONE_API_YT_BASE}/files/download/{urllib.parse.quote(str(fmt_id), safe='')}"
+        print(f"[One-API] Requesting file download: {dl_ep}", flush=True)
+        dl_data = _http_get_json(dl_ep, headers=headers, timeout=45)
+        dl_url = _extract_media_url(dl_data)
+
+    if not dl_url:
+        raise RuntimeError(f"One-API لینک صوتی برنگرداند: {str(data)[:220]}")
+
+    raw_audio = os.path.join("downloads", f"{vid_id}_oneapi.m4a")
+    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+
+    dl_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+    }
+    if "one-api.ir" in dl_url.lower():
+        dl_headers["one-api-token"] = token
+
+    if _download_binary(dl_url, raw_audio, headers=dl_headers, timeout=90):
+        mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
+        if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
+            try:
+                os.remove(raw_audio)
+            except OSError:
+                pass
+        cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+        print(f"[One-API OK] {title} -> {mp3_path}", flush=True)
+        return {
+            "title": str(title),
+            "file": mp3_path,
+            "url": youtube_url,
+            "duration": duration,
+        }
+
+    raise RuntimeError("دانلود فایل صوتی از لینک One-API ناموفق بود.")
+
+
 def download_audio(query_or_url, out_path=None):
-    """پخش از GFw Music و دانلود لینک مستقیم یوتیوب با Fallback خودکار به Cobalt و pytubefix."""
+    """دانلود لینک یوتیوب فقط با Cobalt اختصاصی Railway؛ سایر سرچ‌ها از GFw Music."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک خالی است.")
 
     low = target.lower()
     if "youtube.com/" in low or "youtu.be/" in low:
-        errors = []
-        # ۱) اولویت اول: GFw YouTube API
-        try:
-            print(f"[GFw YouTube] Direct link: {target}", flush=True)
-            return download_via_gfw_youtube(target, out_path=out_path)
-        except Exception as e:
-            errors.append(f"GFw YouTube: {e}")
-            print(f"[GFw YouTube FAILED] {e} -> trying Cobalt...", flush=True)
-
-        # ۲) Fallback اول: Cobalt API
-        try:
-            return download_via_cobalt(target, out_path=out_path)
-        except Exception as e:
-            errors.append(f"Cobalt: {e}")
-            print(f"[Cobalt FAILED] {e} -> trying pytubefix...", flush=True)
-
-        # ۳) Fallback دوم: pytubefix
-        try:
-            return download_via_pytubefix(target, out_path=out_path)
-        except Exception as e:
-            errors.append(f"pytubefix: {e}")
-            print(f"[pytubefix FAILED] {e}", flush=True)
-
-        raise RuntimeError("همه روش‌های دانلود یوتیوب ناموفق بودند:\n" + "\n".join(errors))
+        return download_via_cobalt(target, out_path=out_path)
 
     print(f"[GFw Music / SoundCloud] Downloading for: {target}", flush=True)
     return download_via_gfw_music(target, out_path=out_path)
