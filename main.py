@@ -903,6 +903,47 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         except Exception as e:
             await reply(f"❌ خطا در وب‌سرویس اسپاتیفای (GFw): {e}")
 
+    elif (
+        t.startswith("پخش از یوتیوب ")
+        or t.startswith("پخش یوتیوب ")
+        or t.startswith("یوتیوب ")
+    ):
+        query = re.sub(r"^(پخش از یوتیوب|پخش یوتیوب|یوتیوب)\s+", "", t).strip()
+        if not query:
+            await reply("❌ نام آهنگ یا لینک یوتیوب را بعد از دستور بنویسید.")
+            return
+        url = extract_first_url(query)
+        if url and is_youtube_url(url):
+            yt_url = url
+            yt_title = "YouTube"
+            yt_dur = 0
+            await reply("⏳ در حال دانلود از لینک یوتیوب (GFw API) ...")
+        else:
+            await reply(f"🔎 در حال جست‌وجو در یوتیوب برای «{query}» ...")
+            results = await asyncio.to_thread(search_youtube_music, query, 1)
+            if not results:
+                await reply(f"❌ نتیجه‌ای در یوتیوب برای «{query}» پیدا نشد.")
+                return
+            first = results[0]
+            yt_url = first.get("url")
+            yt_title = first.get("title") or query
+            yt_dur = first.get("duration") or 0
+            await reply(f"⏳ پیدا شد: {yt_title}\nدر حال دانلود از یوتیوب و پخش ...")
+        try:
+            track = await asyncio.to_thread(download_audio, yt_url)
+            player.current = track
+            await play_track_file(
+                client,
+                chat_guid,
+                reply,
+                track.get("file"),
+                track.get("title") or yt_title,
+                track.get("duration") or yt_dur,
+                source="YouTube (GFw)",
+            )
+        except Exception as e:
+            await reply(f"❌ خطا در دانلود از یوتیوب: {e}")
+
     elif t.startswith("پخش "):
         query = t.replace("پخش ", "", 1).strip()
         try:
