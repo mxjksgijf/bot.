@@ -93,7 +93,12 @@ def _ensure_cookies_file():
             f.write(env_cookies + "\n")
 
 
-def _base_ydl_opts(use_cookies=True, player_clients=None):
+def _get_configured_proxy():
+    """دریافت آدرس پروکسی از متغیر محیطی YT_PROXY یا WARP_PROXY."""
+    return (os.getenv("YT_PROXY") or os.getenv("WARP_PROXY") or "").strip()
+
+
+def _base_ydl_opts(use_cookies=True, player_clients=None, use_proxy=True):
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -109,7 +114,7 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
+                "Chrome/133.0.0.0 Safari/537.36"
             ),
             "Accept-Language": "en-US,en;q=0.9",
         },
@@ -117,32 +122,29 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
     extractor_args = {}
     if player_clients:
         extractor_args["youtube"] = {
-            "player_client": player_clients
+            "player_client": player_clients,
+            "skip": ["translated_subs"],
         }
 
     pot_url = os.getenv("POT_SERVER_URL", "").strip()
     if pot_url:
-        print(f"[DEBUG POT] POT_SERVER_URL loaded: {pot_url}", flush=True)
         extractor_args["youtubepot-bgutilhttp"] = {
             "base_url": [pot_url]
         }
-    else:
-        print("[DEBUG POT] POT_SERVER_URL is EMPTY or NOT SET!", flush=True)
 
     if extractor_args:
         opts["extractor_args"] = extractor_args
-        print(f"[DEBUG POT] extractor_args = {extractor_args}", flush=True)
 
-    warp_proxy = os.getenv("WARP_PROXY", "").strip()
-    if warp_proxy:
-        opts["proxy"] = warp_proxy
+    if use_proxy:
+        proxy_url = _get_configured_proxy()
+        if proxy_url:
+            opts["proxy"] = proxy_url
 
     if use_cookies:
         _ensure_cookies_file()
         if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
             opts["cookiefile"] = COOKIES_FILE
     return opts
-
 
 def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None):
     """تبدیل باکیفیت استودیویی و فریم پایدار برای ویس‌چت (۳۲۰kbps، ۴۸ کیلوهرتز استریو، بدون پرش فریم و خش‌خش)"""
@@ -277,86 +279,245 @@ def search_musicbrainz_music(query, max_results=5):
     return results
 
 
-def search_youtube_music(query, max_results=5):
-    """جست‌وجوی مستقیم آهنگ/ویدیو در یوتیوب (بدون نیاز به API Key)."""
+PIPED_INSTANCES = [
+    "https://api.piped.private.coffee",
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+]
+
+
+def _extract_yt_id(url):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", str(url or ""))
+    return m.group(1) if m else None
+
+
+def _search_youtube_html(query, max_results=5):
+    """جست‌وجوی HTML مستقیم یوتیوب با کوکی CONSENT برای عبور از صفحه مسدودسازی/تایید کوکی."""
     results = []
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
+            "Chrome/133.0.0.0 Safari/537.36"
         ),
         "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+        "Cookie": "CONSENT=YES+cb.20240101-01-p0.en+FX+111; SOCS=CAI",
     }
-    try:
-        url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
 
-        m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
-        if m:
-            try:
-                data = json.loads(m.group(1))
-                contents = (
-                    data.get("contents", {})
-                    .get("twoColumnSearchResultsRenderer", {})
-                    .get("primaryContents", {})
-                    .get("sectionListRenderer", {})
-                    .get("contents", [])
-                )
-                seen = set()
-                for section in contents:
-                    items = section.get("itemSectionRenderer", {}).get("contents", [])
-                    for item in items:
-                        vr = item.get("videoRenderer")
-                        if not vr:
-                            continue
-                        vid = vr.get("videoId")
-                        if not vid or vid in seen:
-                            continue
-                        seen.add(vid)
-                        runs = (vr.get("title") or {}).get("runs") or []
-                        title = "".join(r.get("text", "") for r in runs).strip() or query
-                        dur_text = ((vr.get("lengthText") or {}).get("simpleText") or "").strip()
-                        duration = 0
-                        if dur_text:
-                            parts = [int(p) for p in dur_text.split(":") if p.isdigit()]
-                            for p in parts:
-                                duration = duration * 60 + p
-                        results.append({
-                            "id": len(results) + 1,
-                            "title": title,
-                            "url": f"https://www.youtube.com/watch?v={vid}",
-                            "duration": duration,
-                            "source": "YouTube",
-                            "preview": "",
-                        })
-                        if len(results) >= max_results:
-                            return results
-            except Exception as parse_err:
-                print(f"YouTube JSON parse fallback: {parse_err}", flush=True)
+    m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+    if m:
+        try:
+            data = json.loads(m.group(1))
+            contents = (
+                data.get("contents", {})
+                .get("twoColumnSearchResultsRenderer", {})
+                .get("primaryContents", {})
+                .get("sectionListRenderer", {})
+                .get("contents", [])
+            )
+            seen = set()
+            for section in contents:
+                items = section.get("itemSectionRenderer", {}).get("contents", [])
+                for item in items:
+                    vr = item.get("videoRenderer")
+                    if not vr:
+                        continue
+                    vid = vr.get("videoId")
+                    if not vid or vid in seen:
+                        continue
+                    seen.add(vid)
+                    runs = (vr.get("title") or {}).get("runs") or []
+                    title = "".join(r.get("text", "") for r in runs).strip() or query
+                    dur_text = ((vr.get("lengthText") or {}).get("simpleText") or "").strip()
+                    duration = 0
+                    if dur_text:
+                        parts = [int(p) for p in dur_text.split(":") if p.isdigit()]
+                        for p in parts:
+                            duration = duration * 60 + p
+                    results.append({
+                        "id": len(results) + 1,
+                        "title": title,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                        "duration": duration,
+                        "source": "YouTube",
+                        "preview": "",
+                    })
+                    if len(results) >= max_results:
+                        return results
+        except Exception as parse_err:
+            print(f"[YT HTML Search] JSON parse fallback: {parse_err}", flush=True)
 
-        # Fallback regex اگر ساختار ytInitialData تغییر کرده بود
-        seen = set()
-        for vid in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html):
-            if vid in seen:
+    seen = set()
+    for vid in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html):
+        if vid in seen:
+            continue
+        seen.add(vid)
+        results.append({
+            "id": len(results) + 1,
+            "title": query,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "duration": 0,
+            "source": "YouTube",
+            "preview": "",
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _search_youtube_ytdlp_flat(query, max_results=5):
+    """جست‌وجوی سریع و سبک در یوتیوب با yt-dlp (بدون دانلود و بدون نیاز به کوکی)."""
+    opts = _base_ydl_opts(use_cookies=False, player_clients=["android_vr", "ios", "web"], use_proxy=False)
+    opts.update({
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "socket_timeout": 10,
+        "retries": 1,
+    })
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{int(max_results)}:{query}", download=False)
+    entries = (info or {}).get("entries") or []
+    results = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("id") or _extract_yt_id(entry.get("url") or "")
+        if not vid or len(str(vid)) != 11:
+            continue
+        title = (entry.get("title") or query).strip()
+        duration = int(entry.get("duration") or 0)
+        results.append({
+            "id": len(results) + 1,
+            "title": title,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "duration": duration,
+            "source": "YouTube",
+            "preview": "",
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _search_youtube_piped_invidious(query, max_results=5):
+    """جست‌وجوی یوتیوب از طریق سرورهای واسط Piped/Invidious برای دور زدن محدودیت IP ریلوِی."""
+    q_enc = urllib.parse.quote(query, safe="")
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+
+    for base in PIPED_INSTANCES:
+        try:
+            url = f"{base}/search?q={q_enc}&filter=all"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            items = data.get("items") if isinstance(data, dict) else []
+            results = []
+            for item in items or []:
+                if not isinstance(item, dict) or item.get("type") not in (None, "stream"):
+                    continue
+                vid = _extract_yt_id(item.get("url") or "")
+                if not vid:
+                    continue
+                results.append({
+                    "id": len(results) + 1,
+                    "title": (item.get("title") or query).strip(),
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                    "duration": max(0, int(item.get("duration") or 0)),
+                    "source": "YouTube",
+                    "preview": "",
+                })
+                if len(results) >= max_results:
+                    return results
+            if results:
+                return results
+        except Exception as e:
+            print(f"[YT Piped Search] {base} failed: {e}", flush=True)
+
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            url = f"{base}/api/v1/search?q={q_enc}&type=video"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                items = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not isinstance(items, list):
                 continue
-            seen.add(vid)
+            results = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                vid = item.get("videoId")
+                if not vid or len(str(vid)) != 11:
+                    continue
+                results.append({
+                    "id": len(results) + 1,
+                    "title": (item.get("title") or query).strip(),
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                    "duration": max(0, int(item.get("lengthSeconds") or 0)),
+                    "source": "YouTube",
+                    "preview": "",
+                })
+                if len(results) >= max_results:
+                    return results
+            if results:
+                return results
+        except Exception as e:
+            print(f"[YT Invidious Search] {base} failed: {e}", flush=True)
+
+    return []
+
+
+def search_youtube_music(query, max_results=5):
+    """جست‌وجوی چندلایه در یوتیوب (HTML با کوکی Consent -> yt-dlp flat -> Piped/Invidious -> pytubefix)."""
+    target = (query or "").strip()
+    if not target:
+        return []
+
+    for label, fn in (
+        ("HTML", _search_youtube_html),
+        ("yt-dlp flat", _search_youtube_ytdlp_flat),
+        ("Piped/Invidious", _search_youtube_piped_invidious),
+    ):
+        try:
+            res = fn(target, max_results=max_results)
+            if res:
+                print(f"[YouTube Search OK via {label}] {len(res)} results", flush=True)
+                return res
+        except Exception as e:
+            print(f"[YouTube Search] {label} failed: {e}", flush=True)
+
+    try:
+        from pytubefix import Search
+        s = Search(target)
+        results = []
+        for v in (s.results or [])[:max_results]:
+            watch_url = getattr(v, "watch_url", "") or ""
+            if not watch_url:
+                continue
             results.append({
                 "id": len(results) + 1,
-                "title": query,
-                "url": f"https://www.youtube.com/watch?v={vid}",
-                "duration": 0,
+                "title": (getattr(v, "title", None) or target).strip(),
+                "url": watch_url,
+                "duration": int(getattr(v, "length", 0) or 0),
                 "source": "YouTube",
                 "preview": "",
             })
-            if len(results) >= max_results:
-                break
+        if results:
+            print(f"[YouTube Search OK via pytubefix] {len(results)} results", flush=True)
+            return results
     except Exception as e:
-        print(f"YouTube Search Error: {e}", flush=True)
-    return results
+        print(f"[YouTube Search] pytubefix failed: {e}", flush=True)
 
+    return []
 
 def google_search_music(query, max_results=5):
     """دستور سرچ:
@@ -944,7 +1105,7 @@ def download_via_pytubefix(query_or_url, out_path=None):
         watch_url = s.results[0].watch_url
 
     last_err = None
-    for client_name in ("WEB", "ANDROID", "IOS"):
+    for client_name in ("ANDROID_VR", "IOS", "ANDROID", "WEB"):
         try:
             yt = YouTube(watch_url, client=client_name)
             stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
@@ -1174,34 +1335,244 @@ def download_via_one_api(youtube_url, out_path=None):
     raise RuntimeError("دانلود فایل صوتی از لینک One-API ناموفق بود.")
 
 
+def _clean_music_query(title):
+    """تمیز کردن عنوان ویدیوی یوتیوب از کلمات اضافی برای جست‌وجوی دقیق‌تر در منابع جایگزین."""
+    t = (title or "").strip()
+    if not t:
+        return ""
+    t = re.sub(
+        r"[\[\(][^\]\)]*(?:official|video|audio|lyric|lyrics|mv|hd|4k|8k|visualizer|clip|live|full|version|remaster|موزیک\s*ویدیو|آهنگ\s*جدید|کیفیت)[^\]\)]*[\]\)]",
+        " ",
+        t,
+        flags=re.I,
+    )
+    if "|" in t:
+        first_part = t.split("|", 1)[0].strip()
+        if len(first_part) >= 4:
+            t = first_part
+    t = re.sub(
+        r"\b(?:official\s+music\s+video|official\s+video|official\s+audio|music\s+video|lyrics|lyric\s+video|hd|4k|full\s+hd)\b",
+        " ",
+        t,
+        flags=re.I,
+    )
+    t = re.sub(r"\s+", " ", t).strip(" -–—|:")
+    return t or (title or "").strip()
+
+
+def _is_proxy_or_ssl_error(err_text):
+    low = str(err_text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "unexpected_eof_while_reading",
+            "sslerror",
+            "proxyerror",
+            "unable to connect to proxy",
+            "socks",
+            "connection refused",
+            "connection reset",
+            "timed out",
+        )
+    )
+
+
 def download_via_ytdlp(youtube_url, out_path=None):
-    """دانلود صوتی از یوتیوب با yt-dlp و عبور ترافیک از پروکسی WARP_PROXY."""
+    """دانلود صوتی از یوتیوب با چرخش هوشمند کلاینت‌های ضدربات yt-dlp (با/بدون کوکی و محافظ پروکسی خراب)."""
     target = (youtube_url or "").strip()
     if not target:
         raise RuntimeError("لینک یوتیوب خالی است.")
 
-    vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", target)
-    vid_id = vid_id_match.group(1) if vid_id_match else f"yt_{abs(hash(target)) % 1000000}"
+    vid_id = _extract_yt_id(target) or f"yt_{abs(hash(target)) % 1000000}"
     os.makedirs("downloads", exist_ok=True)
-    raw_template = os.path.join("downloads", f"{vid_id}_ytdlp.%(ext)s")
     dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
 
-    opts = _base_ydl_opts(use_cookies=True, player_clients=["tv_embedded", "web", "android"])
-    opts.update({
+    _ensure_cookies_file()
+    has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
+    configured_proxy = _get_configured_proxy()
+
+    # کلاینت‌های بدون کوکی (android_vr / ios / tv) در yt-dlp باید با use_cookies=False اجرا شوند
+    # تا توسط yt-dlp رد نشوند و بیشترین شانس عبور از bot detection را داشته باشند.
+    strategies = []
+    if has_cookies:
+        strategies.append(("cookies+mweb/web/tv", True, ["mweb", "web", "tv"]))
+    strategies.extend([
+        ("android_vr", False, ["android_vr"]),
+        ("ios", False, ["ios"]),
+        ("tv", False, ["tv"]),
+        ("mweb+android", False, ["mweb", "android"]),
+    ])
+
+    use_proxy = bool(configured_proxy)
+    last_err = None
+
+    for label, use_cookies, clients in strategies:
+        for attempt_proxy in ([True, False] if use_proxy else [False]):
+            raw_template = os.path.join("downloads", f"{vid_id}_ytdlp_{abs(hash(label)) % 1000}.%(ext)s")
+            opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients, use_proxy=attempt_proxy)
+            opts.update({
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+                "outtmpl": raw_template,
+                "postprocessors": [],
+            })
+            proxy_tag = configured_proxy if attempt_proxy else "direct"
+            print(f"[yt-dlp] Trying {label} (proxy={proxy_tag}) for {target}...", flush=True)
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(target, download=True)
+                    raw_file = ydl.prepare_filename(info)
+
+                if not os.path.exists(raw_file) or os.path.getsize(raw_file) <= 1024:
+                    raise RuntimeError("فایل دانلودشده توسط yt-dlp خالی یا ناقص است.")
+
+                mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+                if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
+                    try:
+                        os.remove(raw_file)
+                    except OSError:
+                        pass
+
+                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+                title = (info.get("title") or vid_id) if isinstance(info, dict) else vid_id
+                duration = int((info.get("duration") or 0)) if isinstance(info, dict) else 0
+                print(f"[yt-dlp OK via {label}] {title} -> {mp3_path} ({os.path.getsize(mp3_path)} bytes)", flush=True)
+                return {
+                    "title": str(title),
+                    "file": mp3_path,
+                    "url": target,
+                    "duration": duration or get_audio_duration(mp3_path),
+                    "source": "YouTube",
+                }
+            except Exception as e:
+                last_err = e
+                print(f"[yt-dlp] {label} (proxy={proxy_tag}) failed: {e}", flush=True)
+                if attempt_proxy and _is_proxy_or_ssl_error(e):
+                    use_proxy = False
+                    continue
+                break
+
+    raise last_err or RuntimeError("دانلود از یوتیوب با yt-dlp ناموفق بود.")
+
+
+def download_via_piped_invidious(youtube_url, out_path=None):
+    """دانلود مستقیم استریم صوتی همان ویدیوی یوتیوب از طریق سرورهای واسط Piped/Invidious."""
+    vid_id = _extract_yt_id(youtube_url)
+    if not vid_id:
+        raise RuntimeError("شناسه ویدیوی یوتیوب معتبر نیست.")
+
+    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    last_err = None
+
+    for base in PIPED_INSTANCES:
+        try:
+            ep = f"{base}/streams/{vid_id}"
+            req = urllib.request.Request(ep, headers=headers)
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            streams = [s for s in (data.get("audioStreams") or []) if isinstance(s, dict) and s.get("url")]
+            if not streams:
+                continue
+            streams.sort(
+                key=lambda s: (1 if "mp4" in str(s.get("mimeType") or "").lower() else 0, int(s.get("bitrate") or 0)),
+                reverse=True,
+            )
+            best = streams[0]
+            raw_audio = os.path.join("downloads", f"{vid_id}_piped.m4a")
+            if _download_binary(best["url"], raw_audio, timeout=45, retries=1):
+                mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
+                if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
+                    try:
+                        os.remove(raw_audio)
+                    except OSError:
+                        pass
+                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+                title = (data.get("title") or vid_id).strip()
+                duration = int(data.get("duration") or 0) or get_audio_duration(mp3_path)
+                print(f"[Piped OK] {title} -> {mp3_path}", flush=True)
+                return {
+                    "title": title,
+                    "file": mp3_path,
+                    "url": youtube_url,
+                    "duration": duration,
+                    "source": "YouTube (Piped)",
+                }
+        except Exception as e:
+            last_err = e
+            print(f"[Piped] {base} failed: {e}", flush=True)
+
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            ep = f"{base}/api/v1/videos/{vid_id}"
+            req = urllib.request.Request(ep, headers=headers)
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            formats = [
+                f for f in (data.get("adaptiveFormats") or [])
+                if isinstance(f, dict) and "audio/" in str(f.get("type") or "").lower() and f.get("url")
+            ]
+            if not formats:
+                continue
+            formats.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
+            best_url = formats[0]["url"]
+            raw_audio = os.path.join("downloads", f"{vid_id}_inv.m4a")
+            if _download_binary(best_url, raw_audio, timeout=45, retries=1):
+                mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
+                if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
+                    try:
+                        os.remove(raw_audio)
+                    except OSError:
+                        pass
+                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+                title = (data.get("title") or vid_id).strip()
+                duration = int(data.get("lengthSeconds") or 0) or get_audio_duration(mp3_path)
+                print(f"[Invidious OK] {title} -> {mp3_path}", flush=True)
+                return {
+                    "title": title,
+                    "file": mp3_path,
+                    "url": youtube_url,
+                    "duration": duration,
+                    "source": "YouTube (Invidious)",
+                }
+        except Exception as e:
+            last_err = e
+            print(f"[Invidious] {base} failed: {e}", flush=True)
+
+    raise last_err or RuntimeError("سرورهای واسط Piped/Invidious در دسترس نبودند.")
+
+
+def download_via_soundcloud_ytdlp(query, out_path=None):
+    """دانلود مستقیم آهنگ از SoundCloud با yt-dlp (بدون خطای ربات یوتیوب و بدون نیاز به API Key)."""
+    clean_q = _clean_music_query(query)
+    if not clean_q:
+        raise RuntimeError("نام آهنگ برای جست‌وجو در SoundCloud خالی است.")
+
+    os.makedirs("downloads", exist_ok=True)
+    safe_id = abs(hash(clean_q)) % 10000000
+    raw_template = os.path.join("downloads", f"sc_{safe_id}.%(ext)s")
+    dest_mp3 = out_path or os.path.join("downloads", f"sc_{safe_id}_ready.mp3")
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "noprogress": True,
         "format": "bestaudio/best",
         "outtmpl": raw_template,
-        "postprocessors": [],
-    })
-
-    warp_proxy = os.getenv("WARP_PROXY", "").strip()
-    print(f"[yt-dlp] Downloading {target} (proxy={warp_proxy or 'none'})...", flush=True)
-
+        "retries": 2,
+        "socket_timeout": 15,
+    }
+    print(f"[SoundCloud] Searching & downloading: {clean_q}", flush=True)
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=True)
-        raw_file = ydl.prepare_filename(info)
+        info = ydl.extract_info(f"scsearch1:{clean_q}", download=True)
+        entries = (info or {}).get("entries") if isinstance(info, dict) else None
+        entry = entries[0] if entries else info
+        if not entry:
+            raise RuntimeError(f"نتیجه‌ای در SoundCloud برای «{clean_q}» پیدا نشد.")
+        raw_file = ydl.prepare_filename(entry)
 
     if not os.path.exists(raw_file) or os.path.getsize(raw_file) <= 1024:
-        raise RuntimeError("فایل دانلودشده توسط yt-dlp خالی یا ناقص است.")
+        raise RuntimeError("فایل دانلودشده از SoundCloud خالی است.")
 
     mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
     if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
@@ -1211,19 +1582,20 @@ def download_via_ytdlp(youtube_url, out_path=None):
             pass
 
     cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
-    title = (info.get("title") or vid_id) if isinstance(info, dict) else vid_id
-    duration = int((info.get("duration") or 0)) if isinstance(info, dict) else 0
-    print(f"[yt-dlp OK] {title} -> {mp3_path} ({os.path.getsize(mp3_path)} bytes)", flush=True)
+    title = (entry.get("title") or clean_q) if isinstance(entry, dict) else clean_q
+    duration = int((entry.get("duration") or 0)) if isinstance(entry, dict) else 0
+    print(f"[SoundCloud OK] {title} -> {mp3_path}", flush=True)
     return {
         "title": str(title),
         "file": mp3_path,
-        "url": target,
-        "duration": duration,
+        "url": (entry.get("webpage_url") or "") if isinstance(entry, dict) else "",
+        "duration": duration or get_audio_duration(mp3_path),
+        "source": "SoundCloud",
     }
 
 
 def _get_youtube_title_fallback(youtube_url):
-    """گرفتن عنوان ویدیو از oEmbed یوتیوب برای جست‌وجوی دقیق‌تر در GFw Music."""
+    """گرفتن عنوان ویدیو از oEmbed یوتیوب (بدون نیاز به کوکی و بدون مسدودسازی)."""
     try:
         oembed_url = (
             "https://www.youtube.com/oembed?url="
@@ -1241,24 +1613,100 @@ def _get_youtube_title_fallback(youtube_url):
     return None
 
 
-def download_audio(query_or_url, out_path=None):
-    """دانلود لینک یوتیوب با yt-dlp و پروکسی WARP_PROXY؛ در صورت خطا Fallback خودکار به GFw Music."""
+def download_audio(query_or_url, out_path=None, fallback_query=None):
+    """دانلود هوشمند چندلایه بدون خطای ربات:
+    برای یوتیوب: One-API/GFw-YT (در صورت تنظیم) -> yt-dlp چندکلاینته ضدربات -> pytubefix -> Piped/Invidious -> Fallback خودکار (GFw Music -> SoundCloud).
+    برای سایر سرچ‌ها: GFw Music -> SoundCloud.
+    """
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک خالی است.")
 
     low = target.lower()
     if "youtube.com/" in low or "youtu.be/" in low:
+        errors = []
+
+        # لایه ۱: وب‌سرویس‌های اختصاصی یوتیوب (در صورت تنظیم کلید در Railway)
+        if _get_one_api_token():
+            try:
+                res = download_via_one_api(target, out_path=out_path)
+                res.setdefault("source", "YouTube (One-API)")
+                return res
+            except Exception as e:
+                errors.append(f"One-API: {e}")
+                print(f"[YT Layer 1] One-API failed: {e}", flush=True)
+
+        if _get_gfw_yt_key():
+            try:
+                res = download_via_gfw_youtube(target, out_path=out_path)
+                res.setdefault("source", "YouTube (GFw)")
+                return res
+            except Exception as e:
+                errors.append(f"GFw-YT: {e}")
+                print(f"[YT Layer 1] GFw YouTube failed: {e}", flush=True)
+
+        # لایه ۲: yt-dlp با چرخش کلاینت‌های ضدربات (cookies + android_vr + ios + tv)
         try:
             return download_via_ytdlp(target, out_path=out_path)
         except Exception as e:
-            print(f"[yt-dlp Fallback] Failed ({e}). Switching to GFw Music...", flush=True)
-            fallback_query = _get_youtube_title_fallback(target) or target
-            print(f"[yt-dlp Fallback] Searching GFw Music for: {fallback_query}", flush=True)
-            return download_via_gfw_music(fallback_query, out_path=out_path)
+            errors.append(f"yt-dlp: {e}")
+            print(f"[YT Layer 2] yt-dlp failed: {e}", flush=True)
 
-    print(f"[GFw Music / SoundCloud] Downloading for: {target}", flush=True)
-    return download_via_gfw_music(target, out_path=out_path)
+        # لایه ۳: pytubefix (در صورت نصب بودن)
+        try:
+            res = download_via_pytubefix(target, out_path=out_path)
+            res.setdefault("source", "YouTube")
+            return res
+        except Exception as e:
+            errors.append(f"pytubefix: {e}")
+            print(f"[YT Layer 3] pytubefix failed: {e}", flush=True)
+
+        # لایه ۴: سرورهای واسط Piped/Invidious (دانلود دقیق همان ویدیو بدون درگیری با IP ریلوِی)
+        try:
+            return download_via_piped_invidious(target, out_path=out_path)
+        except Exception as e:
+            errors.append(f"Piped/Invidious: {e}")
+            print(f"[YT Layer 4] Piped/Invidious failed: {e}", flush=True)
+
+        # لایه ۵: Fallback هوشمند با عنوان تمیزشده (GFw Music -> SoundCloud) تا ربات خطای bot ندهد
+        raw_title = _get_youtube_title_fallback(target) or ""
+        candidate_queries = []
+        for q in (fallback_query, _clean_music_query(raw_title), raw_title):
+            q = (q or "").strip()
+            if q and q not in candidate_queries:
+                candidate_queries.append(q)
+
+        for cand in candidate_queries:
+            if _get_gfw_music_search_key():
+                try:
+                    print(f"[YT Fallback -> GFw Music] Searching: {cand}", flush=True)
+                    res = download_via_gfw_music(cand, out_path=out_path)
+                    res["source"] = "GFw Music (YT Fallback)"
+                    return res
+                except Exception as e:
+                    print(f"[YT Fallback] GFw Music failed for '{cand}': {e}", flush=True)
+
+            try:
+                print(f"[YT Fallback -> SoundCloud] Searching: {cand}", flush=True)
+                res = download_via_soundcloud_ytdlp(cand, out_path=out_path)
+                res["source"] = "SoundCloud (YT Fallback)"
+                return res
+            except Exception as e:
+                print(f"[YT Fallback] SoundCloud failed for '{cand}': {e}", flush=True)
+
+        raise RuntimeError("دانلود از یوتیوب و منابع جایگزین ناموفق بود: " + " | ".join(errors[:2]))
+
+    # سایر سرچ‌ها (غیر یوتیوب): اول GFw Music و در صورت خطا SoundCloud
+    if _get_gfw_music_search_key():
+        try:
+            print(f"[GFw Music] Downloading for: {target}", flush=True)
+            res = download_via_gfw_music(target, out_path=out_path)
+            res.setdefault("source", "GFw Music")
+            return res
+        except Exception as e:
+            print(f"[GFw Music Fallback -> SoundCloud] Failed ({e})", flush=True)
+
+    return download_via_soundcloud_ytdlp(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
     """ساخت زنجیره فیلتر استودیویی FFmpeg با تراز فریم دقیق و بدون کلیپینگ"""
