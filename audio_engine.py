@@ -854,19 +854,34 @@ def download_via_cobalt(youtube_url, out_path=None):
             vid_id = vid_id_match.group(1) if vid_id_match else "cobalt_music"
             dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
 
-            dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(dl_req, timeout=60) as dl_resp, open(dest_mp3, "wb") as out_f:
-                out_f.write(dl_resp.read())
+            dl_req = urllib.request.Request(
+                dl_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "*/*",
+                },
+            )
+            with urllib.request.urlopen(dl_req, timeout=60) as dl_resp:
+                content_type = dl_resp.headers.get("Content-Type", "")
+                raw_bytes = dl_resp.read()
 
-            if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 1024:
+            with open(dest_mp3, "wb") as out_f:
+                out_f.write(raw_bytes)
+
+            size = len(raw_bytes)
+            print(f"[Cobalt] Tunnel fetched: {size} bytes | Content-Type: {content_type}", flush=True)
+            if size > 1024:
                 title = data.get("filename") or vid_id
-                print(f"[Cobalt] Download OK: {dest_mp3} ({os.path.getsize(dest_mp3)} bytes)", flush=True)
+                print(f"[Cobalt] Download OK: {dest_mp3} ({size} bytes)", flush=True)
                 return {
                     "title": title,
                     "file": dest_mp3,
                     "url": youtube_url,
                     "duration": 0,
                 }
+            raise RuntimeError(
+                f"Cobalt فایل خیلی کوچک/خالی داد ({size} bytes, type={content_type}): {raw_bytes[:200]!r}"
+            )
         raise RuntimeError(f"Cobalt status={status}: {data}")
     except urllib.error.HTTPError as e:
         err_body = ""
