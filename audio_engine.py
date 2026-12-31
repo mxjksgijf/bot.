@@ -108,6 +108,10 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
         opts["extractor_args"] = extractor_args
         print(f"[DEBUG POT] extractor_args = {extractor_args}", flush=True)
 
+    warp_proxy = os.getenv("WARP_PROXY", "").strip()
+    if warp_proxy:
+        opts["proxy"] = warp_proxy
+
     if use_cookies:
         _ensure_cookies_file()
         if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
