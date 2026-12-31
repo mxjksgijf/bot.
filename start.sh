@@ -24,11 +24,12 @@ BindAddress = 127.0.0.1:40000
 BindAddress = 127.0.0.1:40001
 EOF
     echo "[WARP] Starting wireproxy on 127.0.0.1:40000 (SOCKS5) & 127.0.0.1:40001 (HTTP)..."
-    wireproxy -c "$WARP_DIR/wireproxy.conf" > /tmp/wireproxy.log 2>&1 &
+    wireproxy -c "$WARP_DIR/wireproxy.conf" &
     sleep 3
     export WARP_PROXY="socks5h://127.0.0.1:40000"
     export WARP_HTTP_PROXY="http://127.0.0.1:40001"
-    curl -s --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "warp=|ip=" || true
+    echo "[WARP TRACE]"
+    curl -s --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -E "warp=|ip=" || echo "[WARP] Connection FAILED"
 else
     echo "[WARP] WARNING: Could not generate wgcf-profile.conf, continuing without proxy."
 fi
