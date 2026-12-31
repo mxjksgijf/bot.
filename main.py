@@ -17,6 +17,7 @@ from audio_engine import (
     search_itunes_music,
     search_musicbrainz_music,
     search_parssource_music,
+    search_8d_music,
     download_audio,
     download_8d_audio,
     download_via_gfw_spotify,
@@ -795,7 +796,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
 
         await reply(f"🔎 در حال جست‌وجوی 8D برای «{query}»...")
         try:
-            results = await asyncio.to_thread(search_parssource_music, query, 5, 1)
+            results = await asyncio.to_thread(search_8d_music, query, 5, 1)
             if not results:
                 return await reply(f"❌ نتیجه‌ای برای «{query}» پیدا نشد.")
 
@@ -849,24 +850,42 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             await reply(f"⏳ در حال دانلود و پخش: {item['title']} ...")
             try:
                 src_name = item.get("source") or "YouTube"
-                if src_name == "Parssource smusic":
-                    search_term = item.get("url") or item.get("title")
+                item_url = item.get("url") or ""
+                is_8d_item = bool(item.get("is_8d") or src_name == "Parssource smusic")
+                if is_8d_item:
+                    if (
+                        src_name == "Parssource smusic"
+                        or ".mp3" in item_url.lower()
+                        or "api.gfwdev.ir/music/download/" in item_url.lower()
+                        or (src_name == "YouTube" and item_url)
+                    ):
+                        search_term = item_url or item.get("title")
+                    else:
+                        search_term = item.get("title") or item_url
                     track = await asyncio.to_thread(download_8d_audio, search_term)
-                elif src_name == "YouTube" and item.get("url"):
-                    search_term = item["url"]
+                    display_title = item.get("title") or track.get("title") or search_term
+                    if "(8d)" not in display_title.lower():
+                        display_title = f"{display_title} (8D)"
+                    play_source = "8D Audio"
+                elif src_name == "YouTube" and item_url:
+                    search_term = item_url
                     track = await asyncio.to_thread(download_audio, search_term)
+                    display_title = item.get("title") or track.get("title") or search_term
+                    play_source = src_name
                 else:
-                    search_term = item.get("title") or item.get("url")
+                    search_term = item.get("title") or item_url
                     track = await asyncio.to_thread(download_audio, search_term)
+                    display_title = item.get("title") or track.get("title") or search_term
+                    play_source = src_name
                 player.current = track
                 await play_track_file(
                     client,
                     chat_guid,
                     reply,
                     track.get("file"),
-                    item.get("title") or track.get("title") or search_term,
+                    display_title,
                     track.get("duration") or item.get("duration") or 0,
-                    source=src_name,
+                    source=play_source,
                 )
             except Exception as e:
                 await reply(f"❌ خطا در پخش: {e}")
