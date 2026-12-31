@@ -115,20 +115,22 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
     return opts
 
 
-def convert_video_to_mp3(video_path, mp3_path=None, bitrate="128k"):
-    """تبدیل سبک و استاندارد فایل صوتی برای ویس‌چت (رفع خش و قطع و وصلی)"""
+def convert_video_to_mp3(video_path, mp3_path=None, bitrate="256k"):
+    """تبدیل باکیفیت و استاندارد فایل صوتی برای ویس‌چت روی Railway (۴۸ کیلوهرتز استریو بدون خش‌خش)"""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
         mp3_path = f"{base}.mp3"
 
     cmd = [
-        "ffmpeg", "-y",
+        "ffmpeg", "-y", "-nostdin", "-threads", "0",
         "-i", video_path,
         "-vn",
-        "-af", "alimiter=limit=0.95",
-        "-ab", str(bitrate),
+        "-af", "aresample=48000,alimiter=limit=0.95:attack=5:release=50",
+        "-codec:a", "libmp3lame",
+        "-b:a", str(bitrate),
         "-ar", "48000",
         "-ac", "2",
+        "-write_xing", "0",
         mp3_path,
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -1022,31 +1024,47 @@ def download_audio(query_or_url, out_path=None):
     return download_via_gfw_music(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
+    """ساخت زنجیره فیلتر باکیفیت FFmpeg بدون کلیپینگ و خش‌خش"""
     vol = max(1, min(200, volume)) / 100.0
     spd = max(0.5, min(5.0, speed))
     bass_db = (max(0, min(100, bass)) / 100.0) * 15
     treble_db = (max(0, min(100, treble)) / 100.0) * 15
 
-    filters = [f"volume={vol}"]
+    filters = [f"volume={vol:.3f}"]
     if spd != 1.0:
         rem = spd
         while rem > 2.0:
             filters.append("atempo=2.0")
             rem /= 2.0
-        filters.append(f"atempo={rem:.2f}")
+        while rem < 0.5:
+            filters.append("atempo=0.5")
+            rem /= 0.5
+        filters.append(f"atempo={rem:.3f}")
     if bass_db > 0:
-        filters.append(f"bass=g={bass_db:.1f}")
+        filters.append(f"bass=g={bass_db:.1f}:f=100:w=0.6")
     if treble_db > 0:
-        filters.append(f"treble=g={treble_db:.1f}")
-    filters.append("alimiter=limit=0.95")
+        filters.append(f"treble=g={treble_db:.1f}:f=3000:w=0.6")
+    filters.append("aresample=48000")
+    filters.append("alimiter=limit=0.95:attack=5:release=50")
     return ",".join(filters)
 
 
-def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate="128k"):
+def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate="256k"):
+    """اعمال افکت صوتی با کیفیت بالا (۴۸ کیلوهرتز استریو) و نرخ بیت مناسب Railway"""
     af = build_ffmpeg_filter(volume, speed, bass, treble)
-    cmd = ["ffmpeg", "-y"]
+    cmd = ["ffmpeg", "-y", "-nostdin", "-threads", "0"]
     if seek_sec > 0:
         cmd += ["-ss", str(seek_sec)]
-    cmd += ["-i", input_file, "-af", af, "-ab", str(bitrate), "-ar", "48000", "-ac", "2", output_file]
+    cmd += [
+        "-i", input_file,
+        "-vn",
+        "-af", af,
+        "-codec:a", "libmp3lame",
+        "-b:a", str(bitrate),
+        "-ar", "48000",
+        "-ac", "2",
+        "-write_xing", "0",
+        output_file,
+    ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return output_file
