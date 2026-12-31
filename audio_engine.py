@@ -1,3 +1,4 @@
+import gzip
 import html
 import json
 import os
@@ -95,8 +96,14 @@ def _ensure_cookies_file():
 
 
 def _get_configured_proxy():
-    """دریافت آدرس پروکسی از متغیر محیطی YT_PROXY یا WARP_PROXY."""
-    return (os.getenv("YT_PROXY") or os.getenv("WARP_PROXY") or "").strip()
+    """دریافت آدرس پروکسی خارجی از YT_PROXY یا WARP_PROXY (نادیده‌گرفتن خودکار wireproxy خراب لوکال ریلوِی)."""
+    proxy = (os.getenv("YT_PROXY") or os.getenv("WARP_PROXY") or "").strip()
+    if not proxy:
+        return ""
+    allow_local = os.getenv("ALLOW_LOCAL_WARP", "").strip().lower() in ("1", "true", "yes")
+    if not allow_local and any(h in proxy for h in ("127.0.0.1:40000", "127.0.0.1:40001", "localhost:40000", "localhost:40001")):
+        return ""
+    return proxy
 
 
 def _base_ydl_opts(use_cookies=True, player_clients=None, use_proxy=True):
@@ -298,8 +305,26 @@ def _extract_yt_id(url):
     return m.group(1) if m else None
 
 
+_YT_SEARCH_CACHE = {}  # {(norm_query, max_results): (expires_at, results)}
+_YT_SEARCH_CACHE_TTL = 600
+_RE_YT_INITIAL_DATA = re.compile(r"var ytInitialData = (\{.*?\});</script>", re.S)
+_RE_YT_VID_FALLBACK = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+
+
+def _read_http_text(resp):
+    """خواندن سریع پاسخ HTTP با پشتیبانی از فشرده‌سازی gzip (کاهش ~۸۰٪ حجم صفحه یوتیوب)."""
+    raw = resp.read()
+    enc = (resp.headers.get("Content-Encoding") or "").lower()
+    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:
+            pass
+    return raw.decode("utf-8", errors="ignore")
+
+
 def _search_youtube_html(query, max_results=5):
-    """جست‌وجوی HTML مستقیم یوتیوب با کوکی CONSENT برای عبور از صفحه مسدودسازی/تایید کوکی."""
+    """جست‌وجوی فوق‌سریع HTML مستقیم یوتیوب با gzip + فیلتر ویدیو + کوکی CONSENT (اولویت ۱)."""
     results = []
     headers = {
         "User-Agent": (
@@ -308,14 +333,20 @@ def _search_youtube_html(query, max_results=5):
             "Chrome/133.0.0.0 Safari/537.36"
         ),
         "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+        "Accept-Encoding": "gzip",
         "Cookie": "CONSENT=YES+cb.20240101-01-p0.en+FX+111; SOCS=CAI",
     }
-    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
+    # sp=EgIQAQ%3D%3D => فیلتر فقط ویدیو در یوتیوب برای پاسخ سریع‌تر و حذف کانال/پلی‌لیست اضافی
+    url = (
+        "https://www.youtube.com/results?search_query="
+        + urllib.parse.quote(query)
+        + "&sp=EgIQAQ%3D%3D"
+    )
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        html = resp.read().decode("utf-8", errors="ignore")
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        page_html = _read_http_text(resp)
 
-    m = re.search(r"var ytInitialData = (\{.*?\});</script>", html, re.S)
+    m = _RE_YT_INITIAL_DATA.search(page_html)
     if m:
         try:
             data = json.loads(m.group(1))
@@ -359,7 +390,7 @@ def _search_youtube_html(query, max_results=5):
             print(f"[YT HTML Search] JSON parse fallback: {parse_err}", flush=True)
 
     seen = set()
-    for vid in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html):
+    for vid in _RE_YT_VID_FALLBACK.findall(page_html):
         if vid in seen:
             continue
         seen.add(vid)
@@ -382,7 +413,7 @@ def _search_youtube_ytdlp_flat(query, max_results=5):
     opts.update({
         "extract_flat": "in_playlist",
         "skip_download": True,
-        "socket_timeout": 10,
+        "socket_timeout": 8,
         "retries": 1,
     })
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -413,14 +444,14 @@ def _search_youtube_ytdlp_flat(query, max_results=5):
 def _search_youtube_piped_invidious(query, max_results=5):
     """جست‌وجوی یوتیوب از طریق سرورهای واسط Piped/Invidious برای دور زدن محدودیت IP ریلوِی."""
     q_enc = urllib.parse.quote(query, safe="")
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Accept-Encoding": "gzip"}
 
     for base in PIPED_INSTANCES:
         try:
             url = f"{base}/search?q={q_enc}&filter=all"
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(_read_http_text(resp))
             items = data.get("items") if isinstance(data, dict) else []
             results = []
             for item in items or []:
@@ -448,8 +479,8 @@ def _search_youtube_piped_invidious(query, max_results=5):
         try:
             url = f"{base}/api/v1/search?q={q_enc}&type=video"
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                items = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                items = json.loads(_read_http_text(resp))
             if not isinstance(items, list):
                 continue
             results = []
@@ -478,11 +509,19 @@ def _search_youtube_piped_invidious(query, max_results=5):
 
 
 def search_youtube_music(query, max_results=5):
-    """جست‌وجوی چندلایه در یوتیوب (HTML با کوکی Consent -> yt-dlp flat -> Piped/Invidious -> pytubefix)."""
+    """جست‌وجوی بهینه‌شده یوتیوب با کش ۱۰ دقیقه‌ای و اولویت ۱ روی HTML فشرده (gzip)."""
     target = (query or "").strip()
     if not target:
         return []
 
+    cache_key = (target.lower(), int(max_results))
+    now = time.time()
+    cached = _YT_SEARCH_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        print(f"[YouTube Search CACHE HIT] {len(cached[1])} results for '{target}'", flush=True)
+        return [dict(item) for item in cached[1]]
+
+    t0 = time.monotonic()
     for label, fn in (
         ("HTML", _search_youtube_html),
         ("yt-dlp flat", _search_youtube_ytdlp_flat),
@@ -491,7 +530,11 @@ def search_youtube_music(query, max_results=5):
         try:
             res = fn(target, max_results=max_results)
             if res:
-                print(f"[YouTube Search OK via {label}] {len(res)} results", flush=True)
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                print(f"[YouTube Search OK via {label}] {len(res)} results ({elapsed_ms}ms)", flush=True)
+                if len(_YT_SEARCH_CACHE) >= 128:
+                    _YT_SEARCH_CACHE.clear()
+                _YT_SEARCH_CACHE[cache_key] = (now + _YT_SEARCH_CACHE_TTL, [dict(x) for x in res])
                 return res
         except Exception as e:
             print(f"[YouTube Search] {label} failed: {e}", flush=True)
@@ -513,7 +556,9 @@ def search_youtube_music(query, max_results=5):
                 "preview": "",
             })
         if results:
-            print(f"[YouTube Search OK via pytubefix] {len(results)} results", flush=True)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            print(f"[YouTube Search OK via pytubefix] {len(results)} results ({elapsed_ms}ms)", flush=True)
+            _YT_SEARCH_CACHE[cache_key] = (now + _YT_SEARCH_CACHE_TTL, [dict(x) for x in results])
             return results
     except Exception as e:
         print(f"[YouTube Search] pytubefix failed: {e}", flush=True)
@@ -1004,9 +1049,9 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     # لینک‌های googlevideo برگشتی از GFw معمولاً به IP سرور GFw قفل هستند و روی ریلوِی تایم‌اوت می‌دهند؛
     # با تایم‌اوت سریع (۱۰ ثانیه و ۱ تلاش) از گیرکردن ۵ دقیقه‌ای جلوگیری می‌کنیم.
     is_gv = "googlevideo.com" in dl_url.lower()
-    dl_timeout = 10 if is_gv else 25
+    dl_timeout = 8 if is_gv else 25
     dl_retries = 1 if is_gv else 2
-    dl_max_sec = 20 if is_gv else 45
+    dl_max_sec = 15 if is_gv else 45
     if _download_binary(dl_url, raw_audio, headers=dl_headers, timeout=dl_timeout, retries=dl_retries, max_total_seconds=dl_max_sec):
         mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
         if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
@@ -1627,11 +1672,12 @@ def _get_youtube_title_fallback(youtube_url):
     return None
 
 
+_LAST_WORKING_YT_LAYER = None  # به خاطر سپردن سریع‌ترین لایه موفق دانلود یوتیوب
+
+
 def download_audio(query_or_url, out_path=None, fallback_query=None):
-    """دانلود هوشمند چندلایه بدون خطای ربات:
-    برای یوتیوب: One-API/GFw-YT (در صورت تنظیم) -> yt-dlp چندکلاینته ضدربات -> pytubefix -> Piped/Invidious -> Fallback خودکار (GFw Music -> SoundCloud).
-    برای سایر سرچ‌ها: GFw Music -> SoundCloud.
-    """
+    """دانلود هوشمند چندلایه و خودتطبیق‌شونده (هر لایه یوتیوب که موفق شود خودکار به اولویت ۱ می‌رود)."""
+    global _LAST_WORKING_YT_LAYER
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک خالی است.")
@@ -1639,51 +1685,30 @@ def download_audio(query_or_url, out_path=None, fallback_query=None):
     low = target.lower()
     if "youtube.com/" in low or "youtu.be/" in low:
         errors = []
-
-        # لایه ۱: One-API (در صورت تنظیم توکن)
+        layers = []
         if _get_one_api_token():
-            try:
-                res = download_via_one_api(target, out_path=out_path)
-                res.setdefault("source", "YouTube (One-API)")
-                return res
-            except Exception as e:
-                errors.append(f"One-API: {e}")
-                print(f"[YT Layer 1] One-API failed: {e}", flush=True)
-
-        # لایه ۲: yt-dlp با چرخش کلاینت‌های ضدربات (cookies + android_vr + ios + tv)
-        try:
-            return download_via_ytdlp(target, out_path=out_path)
-        except Exception as e:
-            errors.append(f"yt-dlp: {e}")
-            print(f"[YT Layer 2] yt-dlp failed: {e}", flush=True)
-
-        # لایه ۳: pytubefix (در صورت نصب بودن)
-        try:
-            res = download_via_pytubefix(target, out_path=out_path)
-            res.setdefault("source", "YouTube")
-            return res
-        except Exception as e:
-            errors.append(f"pytubefix: {e}")
-            print(f"[YT Layer 3] pytubefix failed: {e}", flush=True)
-
-        # لایه ۴: سرورهای واسط Piped/Invidious (دانلود دقیق همان ویدیو بدون درگیری با IP ریلوِی)
-        try:
-            return download_via_piped_invidious(target, out_path=out_path)
-        except Exception as e:
-            errors.append(f"Piped/Invidious: {e}")
-            print(f"[YT Layer 4] Piped/Invidious failed: {e}", flush=True)
-
-        # لایه ۴.۵: GFw YouTube با تایم‌اوت سریع (فقط اگر لایه‌های قبلی ناموفق بودند)
+            layers.append(("One-API", lambda: download_via_one_api(target, out_path=out_path), "YouTube (One-API)"))
+        layers.append(("yt-dlp", lambda: download_via_ytdlp(target, out_path=out_path), "YouTube"))
+        layers.append(("pytubefix", lambda: download_via_pytubefix(target, out_path=out_path), "YouTube"))
+        layers.append(("Piped/Invidious", lambda: download_via_piped_invidious(target, out_path=out_path), "YouTube (Piped)"))
         if _get_gfw_yt_key():
+            layers.append(("GFw-YT", lambda: download_via_gfw_youtube(target, out_path=out_path), "YouTube (GFw)"))
+
+        # اگر قبلاً یکی از لایه‌ها جواب داده، همان را خودکار اول بگذار تا زمان هدر نرود
+        if _LAST_WORKING_YT_LAYER:
+            layers.sort(key=lambda item: 0 if item[0] == _LAST_WORKING_YT_LAYER else 1)
+
+        for name, fn, default_src in layers:
             try:
-                res = download_via_gfw_youtube(target, out_path=out_path)
-                res.setdefault("source", "YouTube (GFw)")
+                res = fn()
+                res.setdefault("source", default_src)
+                _LAST_WORKING_YT_LAYER = name
                 return res
             except Exception as e:
-                errors.append(f"GFw-YT: {e}")
-                print(f"[YT Layer 4.5] GFw YouTube failed: {e}", flush=True)
+                errors.append(f"{name}: {e}")
+                print(f"[YT Layer {name}] failed: {e}", flush=True)
 
-        # لایه ۵: Fallback هوشمند با عنوان تمیزشده (GFw Music -> SoundCloud) تا ربات خطای bot ندهد
+        # Fallback هوشمند با عنوان تمیزشده (GFw Music -> SoundCloud)
         raw_title = _get_youtube_title_fallback(target) or ""
         candidate_queries = []
         for q in (fallback_query, _clean_music_query(raw_title), raw_title):
