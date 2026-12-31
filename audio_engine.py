@@ -828,7 +828,7 @@ def download_via_cobalt(youtube_url, out_path=None):
     payload = json.dumps({
         "url": youtube_url,
         "downloadMode": "audio",
-        "audioFormat": "mp3",
+        "audioFormat": "best",
         "audioBitrate": "128",
     }).encode("utf-8")
 
