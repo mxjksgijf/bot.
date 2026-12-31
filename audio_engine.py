@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.parse
@@ -10,8 +11,29 @@ import yt_dlp
 
 os.makedirs("downloads", exist_ok=True)
 
+DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "320k").strip() or "320k"
+
+
+def get_audio_duration(file_path):
+    """استخراج دقیق مدت‌زمان فایل صوتی با ffprobe برای نمایش دقیق نوار پیشرفت و فریم پلیر."""
+    if not file_path or not os.path.exists(file_path):
+        return 0
+    try:
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(file_path),
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=10)
+        val = out.decode("utf-8", errors="ignore").strip()
+        return max(0, int(round(float(val)))) if val else 0
+    except Exception:
+        return 0
+
 def cleanup_downloads(folder="downloads", max_files=5, max_age_seconds=3600, keep_paths=None):
-    """پاک‌سازی خودکار فایل‌های قدیمی پوشه downloads برای خالی ماندن حافظه سرور."""
+    """پاک‌سازی سریع و سبک فایل‌های قدیمی پوشه downloads با os.scandir."""
     if not os.path.isdir(folder):
         return 0
     keep = {os.path.abspath(p) for p in (keep_paths or []) if p}
@@ -19,27 +41,29 @@ def cleanup_downloads(folder="downloads", max_files=5, max_age_seconds=3600, kee
     files = []
     removed = 0
 
-    for name in os.listdir(folder):
-        path = os.path.join(folder, name)
-        if not os.path.isfile(path):
-            continue
-        abs_path = os.path.abspath(path)
-        if abs_path in keep:
-            continue
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            continue
-        if max_age_seconds and (now - mtime) > max_age_seconds:
-            try:
-                os.remove(path)
-                removed += 1
-            except OSError:
-                pass
-        else:
-            files.append((mtime, path))
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                abs_path = os.path.abspath(entry.path)
+                if abs_path in keep:
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if max_age_seconds and (now - mtime) > max_age_seconds:
+                    try:
+                        os.remove(abs_path)
+                        removed += 1
+                    except OSError:
+                        pass
+                else:
+                    files.append((mtime, abs_path))
+    except OSError:
+        return removed
 
-    # اگر تعداد فایل‌های باقی‌مانده از max_files بیشتر بود، قدیمی‌ترین‌ها را حذف کن
     if max_files is not None and len(files) > max_files:
         files.sort(key=lambda x: x[0])
         for _, path in files[: len(files) - max_files]:
@@ -80,6 +104,7 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
         "retries": 2,
         "fragment_retries": 2,
         "file_access_retries": 1,
+        "socket_timeout": 15,
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -119,22 +144,25 @@ def _base_ydl_opts(use_cookies=True, player_clients=None):
     return opts
 
 
-def convert_video_to_mp3(video_path, mp3_path=None, bitrate="256k"):
-    """تبدیل باکیفیت و استاندارد فایل صوتی برای ویس‌چت روی Railway (۴۸ کیلوهرتز استریو بدون خش‌خش)"""
+def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None):
+    """تبدیل باکیفیت استودیویی و فریم پایدار برای ویس‌چت (۳۲۰kbps، ۴۸ کیلوهرتز استریو، بدون پرش فریم و خش‌خش)"""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
         mp3_path = f"{base}.mp3"
+    br = str(bitrate or DEFAULT_AUDIO_BITRATE)
 
     cmd = [
-        "ffmpeg", "-y", "-nostdin", "-threads", "0",
+        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "0",
         "-i", video_path,
         "-vn",
-        "-af", "aresample=48000,alimiter=limit=0.95:attack=5:release=50",
+        "-af", "aresample=48000:async=1:first_pts=0,highpass=f=25,alimiter=limit=0.95:attack=5:release=50",
         "-codec:a", "libmp3lame",
-        "-b:a", str(bitrate),
+        "-b:a", br,
+        "-compression_level", "0",
         "-ar", "48000",
         "-ac", "2",
         "-write_xing", "0",
+        "-id3v2_version", "0",
         mp3_path,
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -448,7 +476,7 @@ def _download_binary(url, dest_path, headers=None, timeout=30, retries=3):
         req = urllib.request.Request(url, headers=req_headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out_f:
-                out_f.write(resp.read())
+                shutil.copyfileobj(resp, out_f, length=65536)
             if os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024:
                 return True
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
@@ -1011,7 +1039,7 @@ def download_via_gfw_music(query_or_url, out_path=None):
             "title": str(title),
             "file": mp3_path,
             "url": dl_url,
-            "duration": duration,
+            "duration": duration or get_audio_duration(mp3_path),
         }
 
     raise RuntimeError("دانلود فایل MP3 از لینک GFw Music ناموفق بود.")
@@ -1233,13 +1261,13 @@ def download_audio(query_or_url, out_path=None):
     return download_via_gfw_music(target, out_path=out_path)
 
 def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
-    """ساخت زنجیره فیلتر باکیفیت FFmpeg بدون کلیپینگ و خش‌خش"""
+    """ساخت زنجیره فیلتر استودیویی FFmpeg با تراز فریم دقیق و بدون کلیپینگ"""
     vol = max(1, min(200, volume)) / 100.0
     spd = max(0.5, min(5.0, speed))
     bass_db = (max(0, min(100, bass)) / 100.0) * 15
     treble_db = (max(0, min(100, treble)) / 100.0) * 15
 
-    filters = [f"volume={vol:.3f}"]
+    filters = ["highpass=f=25", f"volume={vol:.3f}"]
     if spd != 1.0:
         rem = spd
         while rem > 2.0:
@@ -1250,18 +1278,19 @@ def build_ffmpeg_filter(volume=100, speed=1.0, bass=0, treble=0):
             rem /= 0.5
         filters.append(f"atempo={rem:.3f}")
     if bass_db > 0:
-        filters.append(f"bass=g={bass_db:.1f}:f=100:w=0.6")
+        filters.append(f"bass=g={bass_db:.1f}:f=95:w=0.6")
     if treble_db > 0:
-        filters.append(f"treble=g={treble_db:.1f}:f=3000:w=0.6")
-    filters.append("aresample=48000")
+        filters.append(f"treble=g={treble_db:.1f}:f=3200:w=0.6")
+    filters.append("aresample=48000:async=1:first_pts=0")
     filters.append("alimiter=limit=0.95:attack=5:release=50")
     return ",".join(filters)
 
 
-def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate="256k"):
-    """اعمال افکت صوتی با کیفیت بالا (۴۸ کیلوهرتز استریو) و نرخ بیت مناسب Railway"""
+def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, treble=0, seek_sec=0, bitrate=None):
+    """اعمال افکت صوتی با کیفیت ۳۲۰kbps، نرخ نمونه‌برداری ۴۸ کیلوهرتز استریو و فریم بدون پرش"""
     af = build_ffmpeg_filter(volume, speed, bass, treble)
-    cmd = ["ffmpeg", "-y", "-nostdin", "-threads", "0"]
+    br = str(bitrate or DEFAULT_AUDIO_BITRATE)
+    cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "0"]
     if seek_sec > 0:
         cmd += ["-ss", str(seek_sec)]
     cmd += [
@@ -1269,13 +1298,15 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
         "-vn",
         "-af", af,
         "-codec:a", "libmp3lame",
-        "-b:a", str(bitrate),
+        "-b:a", br,
+        "-compression_level", "0",
         "-ar", "48000",
         "-ac", "2",
         "-write_xing", "0",
+        "-id3v2_version", "0",
         output_file,
     ]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     return output_file
 
 # ---------------- 8D Audio API (Parssource smusic + audio-8D) & FFmpeg Fallback ----------------
@@ -1403,22 +1434,32 @@ def convert_url_to_8d_api(audio_url, dest_mp3=None):
     raise RuntimeError("دانلود فایل صوتی 8D از لینک خروجی ناموفق بود.")
 
 
-def apply_8d_ffmpeg(input_file, output_file=None, bitrate="256k"):
-    """ساخت افکت 8D به‌صورت لوکال با FFmpeg (Fallback وقتی وب‌سرویس در دسترس نباشد)."""
+def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
+    """ساخت افکت 8D استودیویی با چرخش سینوسی استریو، بازکردن فضا و ریورب ملایم (۳۲۰kbps / 48kHz)."""
     if not output_file:
         base, _ = os.path.splitext(input_file)
         output_file = f"{base}_8d.mp3"
+    br = str(bitrate or DEFAULT_AUDIO_BITRATE)
 
     cmd = [
-        "ffmpeg", "-y", "-nostdin", "-threads", "0",
+        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "0",
         "-i", input_file,
         "-vn",
-        "-af", "apulsator=hz=0.125,aresample=48000,alimiter=limit=0.95:attack=5:release=50",
+        "-af", (
+            "highpass=f=25,"
+            "apulsator=mode=sine:hz=0.125:amount=0.85,"
+            "extrastereo=m=1.35,"
+            "aecho=0.8:0.88:35:0.22,"
+            "aresample=48000:async=1:first_pts=0,"
+            "alimiter=limit=0.95:attack=5:release=50"
+        ),
         "-codec:a", "libmp3lame",
-        "-b:a", str(bitrate),
+        "-b:a", br,
+        "-compression_level", "0",
         "-ar", "48000",
         "-ac", "2",
         "-write_xing", "0",
+        "-id3v2_version", "0",
         output_file,
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -1464,7 +1505,7 @@ def download_8d_audio(query_or_url, out_path=None):
                 "title": f"{title} (8D)",
                 "file": mp3_8d,
                 "url": src_url,
-                "duration": duration,
+                "duration": duration or get_audio_duration(mp3_8d),
             }
         except Exception as e:
             print(f"[8D API Fallback] Failed ({e}). Trying local download + FFmpeg 8D...", flush=True)
@@ -1488,7 +1529,7 @@ def download_8d_audio(query_or_url, out_path=None):
                     "title": f"{title} (8D)",
                     "file": mp3_8d,
                     "url": src_url,
-                    "duration": duration,
+                    "duration": duration or get_audio_duration(mp3_8d),
                 }
         except Exception as e:
             print(f"[smusic Download Fallback] Failed ({e}). Using download_audio...", flush=True)
@@ -1512,7 +1553,7 @@ def download_8d_audio(query_or_url, out_path=None):
             "title": f"{title} (8D)",
             "file": mp3_8d,
             "url": src_url,
-            "duration": duration,
+            "duration": duration or get_audio_duration(mp3_8d),
         }
 
     raise RuntimeError("فایل صوتی برای تبدیل به 8D در دسترس نیست.")
