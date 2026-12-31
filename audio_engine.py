@@ -1146,15 +1146,63 @@ def download_via_one_api(youtube_url, out_path=None):
     raise RuntimeError("دانلود فایل صوتی از لینک One-API ناموفق بود.")
 
 
+def download_via_ytdlp(youtube_url, out_path=None):
+    """دانلود صوتی از یوتیوب با yt-dlp و عبور ترافیک از پروکسی WARP_PROXY."""
+    target = (youtube_url or "").strip()
+    if not target:
+        raise RuntimeError("لینک یوتیوب خالی است.")
+
+    vid_id_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", target)
+    vid_id = vid_id_match.group(1) if vid_id_match else f"yt_{abs(hash(target)) % 1000000}"
+    os.makedirs("downloads", exist_ok=True)
+    raw_template = os.path.join("downloads", f"{vid_id}_ytdlp.%(ext)s")
+    dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
+
+    opts = _base_ydl_opts(use_cookies=True, player_clients=["tv_embedded", "web", "android"])
+    opts.update({
+        "format": "bestaudio/best",
+        "outtmpl": raw_template,
+        "postprocessors": [],
+    })
+
+    warp_proxy = os.getenv("WARP_PROXY", "").strip()
+    print(f"[yt-dlp] Downloading {target} (proxy={warp_proxy or 'none'})...", flush=True)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=True)
+        raw_file = ydl.prepare_filename(info)
+
+    if not os.path.exists(raw_file) or os.path.getsize(raw_file) <= 1024:
+        raise RuntimeError("فایل دانلودشده توسط yt-dlp خالی یا ناقص است.")
+
+    mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+    if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
+        try:
+            os.remove(raw_file)
+        except OSError:
+            pass
+
+    cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+    title = (info.get("title") or vid_id) if isinstance(info, dict) else vid_id
+    duration = int((info.get("duration") or 0)) if isinstance(info, dict) else 0
+    print(f"[yt-dlp OK] {title} -> {mp3_path} ({os.path.getsize(mp3_path)} bytes)", flush=True)
+    return {
+        "title": str(title),
+        "file": mp3_path,
+        "url": target,
+        "duration": duration,
+    }
+
+
 def download_audio(query_or_url, out_path=None):
-    """دانلود لینک یوتیوب فقط با Cobalt اختصاصی Railway؛ سایر سرچ‌ها از GFw Music."""
+    """دانلود لینک یوتیوب با yt-dlp و پروکسی WARP_PROXY؛ سایر سرچ‌ها از GFw Music."""
     target = (query_or_url or "").strip()
     if not target:
         raise RuntimeError("نام آهنگ یا لینک خالی است.")
 
     low = target.lower()
     if "youtube.com/" in low or "youtu.be/" in low:
-        return download_via_cobalt(target, out_path=out_path)
+        return download_via_ytdlp(target, out_path=out_path)
 
     print(f"[GFw Music / SoundCloud] Downloading for: {target}", flush=True)
     return download_via_gfw_music(target, out_path=out_path)
