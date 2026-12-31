@@ -786,7 +786,21 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     raw_audio = os.path.join("downloads", f"{vid_id}_gfw.m4a")
     dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
 
-    if _download_binary(dl_url, raw_audio, headers={"User-Agent": "Mozilla/5.0"}, timeout=90):
+    dl_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.youtube.com/",
+        "Origin": "https://www.youtube.com",
+    }
+    if "api.gfwdev.ir" in dl_url.lower():
+        dl_headers["X-API-Key"] = api_key
+
+    if _download_binary(dl_url, raw_audio, headers=dl_headers, timeout=90):
         mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
         if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
             try:
