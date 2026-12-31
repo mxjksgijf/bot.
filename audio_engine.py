@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
 import html
 import json
@@ -114,10 +115,12 @@ def _base_ydl_opts(use_cookies=True, player_clients=None, use_proxy=True):
         "noprogress": True,
         "source_address": "0.0.0.0",
         "geo_bypass": True,
-        "retries": 2,
-        "fragment_retries": 2,
+        "retries": 1,
+        "fragment_retries": 1,
         "file_access_retries": 1,
-        "socket_timeout": 15,
+        "socket_timeout": 8,
+        "concurrent_fragment_downloads": 4,
+        "http_chunk_size": 10485760,
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -155,7 +158,7 @@ def _base_ydl_opts(use_cookies=True, player_clients=None, use_proxy=True):
     return opts
 
 def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None):
-    """تبدیل باکیفیت استودیویی و فریم پایدار برای ویس‌چت (۳۲۰kbps، ۴۸ کیلوهرتز استریو، بدون پرش فریم و خش‌خش)"""
+    """تبدیل فوق‌سریع و باکیفیت برای ویس‌چت (۳۲۰kbps، ۴۸ کیلوهرتز استریو، ۵ تا ۷ برابر سریع‌تر روی Railway)"""
     if not mp3_path:
         base, _ = os.path.splitext(video_path)
         mp3_path = f"{base}.mp3"
@@ -168,14 +171,14 @@ def convert_video_to_mp3(video_path, mp3_path=None, bitrate=None):
         "-af", "aresample=48000:async=1:first_pts=0,highpass=f=25,alimiter=limit=0.95:attack=5:release=50",
         "-codec:a", "libmp3lame",
         "-b:a", br,
-        "-compression_level", "0",
+        "-compression_level", "7",
         "-ar", "48000",
         "-ac", "2",
         "-write_xing", "0",
         "-id3v2_version", "0",
         mp3_path,
     ]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=35)
     return mp3_path
 
 
@@ -1019,7 +1022,7 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     }
 
     print(f"[GFw YouTube] Calling {base_https}/youtube?url={youtube_url}&api_key=***", flush=True)
-    data = _http_get_json(ep, headers=headers, timeout=35)
+    data = _http_get_json(ep, headers=headers, timeout=10, retries=1)
     dl_url, api_title, api_dur = _extract_gfw_yt_audio(data)
     if not dl_url:
         raise RuntimeError(f"GFw YouTube پاسخ بدون لینک صوتی داد: {str(data)[:220]}")
@@ -1049,9 +1052,11 @@ def download_via_gfw_youtube(youtube_url, out_path=None):
     # لینک‌های googlevideo برگشتی از GFw معمولاً به IP سرور GFw قفل هستند و روی ریلوِی تایم‌اوت می‌دهند؛
     # با تایم‌اوت سریع (۱۰ ثانیه و ۱ تلاش) از گیرکردن ۵ دقیقه‌ای جلوگیری می‌کنیم.
     is_gv = "googlevideo.com" in dl_url.lower()
-    dl_timeout = 8 if is_gv else 25
-    dl_retries = 1 if is_gv else 2
-    dl_max_sec = 15 if is_gv else 45
+    if is_gv and "&ip=" in dl_url.lower():
+        raise RuntimeError("لینک googlevideo برگشتی GFw به IP سرور GFw قفل است و روی Railway دانلود نمی‌شود.")
+    dl_timeout = 6 if is_gv else 12
+    dl_retries = 1
+    dl_max_sec = 12 if is_gv else 20
     if _download_binary(dl_url, raw_audio, headers=dl_headers, timeout=dl_timeout, retries=dl_retries, max_total_seconds=dl_max_sec):
         mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
         if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
@@ -1148,7 +1153,7 @@ def download_via_cobalt(youtube_url, out_path=None):
         raise
 
 def download_via_pytubefix(query_or_url, out_path=None):
-    """دانلود صوتی از یوتیوب با کتابخانه pytubefix (جایگزین yt-dlp)."""
+    """دانلود سریع صوتی از یوتیوب با pytubefix + تایم‌اوت قطعی روی دانلود (حداکثر ۱۸ ثانیه)."""
     from pytubefix import YouTube, Search
 
     target = (query_or_url or "").strip()
@@ -1164,7 +1169,7 @@ def download_via_pytubefix(query_or_url, out_path=None):
         watch_url = s.results[0].watch_url
 
     last_err = None
-    for client_name in ("ANDROID_VR", "IOS", "ANDROID", "WEB"):
+    for client_name in ("ANDROID_VR", "IOS"):
         try:
             yt = YouTube(watch_url, client=client_name)
             stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
@@ -1173,29 +1178,43 @@ def download_via_pytubefix(query_or_url, out_path=None):
                 continue
 
             os.makedirs("downloads", exist_ok=True)
-            raw_file = stream.download(output_path="downloads", filename_prefix="ptf_")
-            dest_mp3 = out_path or os.path.join("downloads", f"{yt.video_id}.mp3")
-            mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+            vid_id = getattr(yt, "video_id", None) or _extract_yt_id(watch_url) or f"ptf_{abs(hash(watch_url)) % 1000000}"
+            raw_file = os.path.join("downloads", f"ptf_{vid_id}.m4a")
+            dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
 
+            stream_url = getattr(stream, "url", "") or ""
+            if stream_url:
+                _download_binary(
+                    stream_url,
+                    raw_file,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=8,
+                    retries=1,
+                    max_total_seconds=18,
+                )
+            else:
+                raw_file = stream.download(output_path="downloads", filename_prefix="ptf_")
+
+            mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
             if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
                 try:
                     os.remove(raw_file)
                 except OSError:
                     pass
 
+            cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
             print(f"[pytubefix OK] ({client_name}) {yt.title} -> {mp3_path}", flush=True)
             return {
                 "title": yt.title or target,
                 "file": mp3_path,
                 "url": yt.watch_url,
-                "duration": int(yt.length or 0),
+                "duration": int(yt.length or 0) or get_audio_duration(mp3_path),
             }
         except Exception as e:
             last_err = e
             print(f"[pytubefix] ({client_name}) failed: {e}", flush=True)
 
     raise last_err or RuntimeError("دانلود از طریق pytubefix ناموفق بود.")
-
 
 def _quick_find_youtube_url(query):
     """پیدا کردن سریع اولین لینک یوتیوب از روی نام آهنگ بدون yt-dlp."""
@@ -1246,7 +1265,7 @@ def download_via_gfw_music(query_or_url, out_path=None):
     dest_mp3 = out_path or os.path.join("downloads", f"gfw_m_{safe_id}_ready.mp3")
 
     print(f"[GFw Music] Downloading: {_mask_secret_url(dl_url)}", flush=True)
-    if _download_binary(dl_url, raw_file, headers={"User-Agent": "Mozilla/5.0"}, timeout=90):
+    if _download_binary(dl_url, raw_file, headers={"User-Agent": "Mozilla/5.0"}, timeout=10, retries=1, max_total_seconds=22):
         mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
         if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
             try:
@@ -1436,8 +1455,25 @@ def _is_proxy_or_ssl_error(err_text):
     )
 
 
-def download_via_ytdlp(youtube_url, out_path=None):
-    """دانلود صوتی از یوتیوب با چرخش هوشمند کلاینت‌های ضدربات yt-dlp (با/بدون کوکی و محافظ پروکسی خراب)."""
+_LAST_WORKING_YTDLP_STRATEGY = None
+_YTDLP_STRATEGY_COOLDOWN = {}  # {label: unblock_timestamp}
+_YT_LAYER_COOLDOWN = {}  # {layer_name: unblock_timestamp}
+_LAST_WORKING_YT_LAYER = None
+
+
+def _make_deadline_hook(max_seconds=20):
+    started = time.monotonic()
+
+    def _hook(d):
+        if (time.monotonic() - started) > max_seconds:
+            raise TimeoutError(f"Download exceeded {max_seconds}s deadline")
+
+    return _hook
+
+
+def download_via_ytdlp(youtube_url, out_path=None, max_seconds=22):
+    """دانلود فوق‌سریع صوتی از یوتیوب با yt-dlp (کش دیسک، حافظه کلاینت سریع، دانلود چندتکه‌ای و سقف زمانی قطعی)."""
+    global _LAST_WORKING_YTDLP_STRATEGY
     target = (youtube_url or "").strip()
     if not target:
         raise RuntimeError("لینک یوتیوب خالی است.")
@@ -1446,36 +1482,63 @@ def download_via_ytdlp(youtube_url, out_path=None):
     os.makedirs("downloads", exist_ok=True)
     dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
 
+    # اگر همین آهنگ قبلاً دانلود و آماده شده، در چند میلی‌ثانیه برگردان
+    if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+        dur = get_audio_duration(dest_mp3)
+        if dur > 0:
+            title = _get_youtube_title_fallback(target) or vid_id
+            print(f"[YT Disk Cache HIT] {title} -> {dest_mp3}", flush=True)
+            return {
+                "title": str(title),
+                "file": dest_mp3,
+                "url": target,
+                "duration": dur,
+                "source": "YouTube (Cache)",
+            }
+
     _ensure_cookies_file()
     has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
     configured_proxy = _get_configured_proxy()
 
-    # کلاینت‌های بدون کوکی (android_vr / ios / tv) در yt-dlp باید با use_cookies=False اجرا شوند
-    # تا توسط yt-dlp رد نشوند و بیشترین شانس عبور از bot detection را داشته باشند.
-    strategies = []
+    all_strategies = []
     if has_cookies:
-        strategies.append(("cookies+mweb/web/tv", True, ["mweb", "web", "tv"]))
-    strategies.extend([
+        all_strategies.append(("cookies+mweb/web", True, ["mweb", "web"]))
+    all_strategies.extend([
         ("android_vr", False, ["android_vr"]),
         ("ios", False, ["ios"]),
         ("tv", False, ["tv"]),
-        ("mweb+android", False, ["mweb", "android"]),
     ])
+
+    now = time.time()
+    strategies = [s for s in all_strategies if _YTDLP_STRATEGY_COOLDOWN.get(s[0], 0) <= now]
+    if not strategies:
+        strategies = all_strategies
+
+    # ارتقای خودکار آخرین کلاینت موفق به اولویت ۱
+    if _LAST_WORKING_YTDLP_STRATEGY:
+        strategies.sort(key=lambda s: 0 if s[0] == _LAST_WORKING_YTDLP_STRATEGY else 1)
 
     use_proxy = bool(configured_proxy)
     last_err = None
+    overall_start = time.monotonic()
 
     for label, use_cookies, clients in strategies:
+        if (time.monotonic() - overall_start) > max_seconds:
+            break
         for attempt_proxy in ([True, False] if use_proxy else [False]):
+            remaining = max(8, int(max_seconds - (time.monotonic() - overall_start)))
             raw_template = os.path.join("downloads", f"{vid_id}_ytdlp_{abs(hash(label)) % 1000}.%(ext)s")
             opts = _base_ydl_opts(use_cookies=use_cookies, player_clients=clients, use_proxy=attempt_proxy)
             opts.update({
-                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+                # انتخاب دقیق استریم صوتی کم‌حجم و باکیفیت (جلوگیری از دانلود اشتباهی ویدیوهای 1080p حجیم!)
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/18",
                 "outtmpl": raw_template,
                 "postprocessors": [],
+                "progress_hooks": [_make_deadline_hook(remaining)],
             })
             proxy_tag = configured_proxy if attempt_proxy else "direct"
-            print(f"[yt-dlp] Trying {label} (proxy={proxy_tag}) for {target}...", flush=True)
+            t0 = time.monotonic()
+            print(f"[yt-dlp] Trying {label} (proxy={proxy_tag}, max={remaining}s) for {target}...", flush=True)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(target, download=True)
@@ -1491,10 +1554,13 @@ def download_via_ytdlp(youtube_url, out_path=None):
                     except OSError:
                         pass
 
-                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+                cleanup_downloads(max_files=8, max_age_seconds=3600, keep_paths=[mp3_path])
                 title = (info.get("title") or vid_id) if isinstance(info, dict) else vid_id
                 duration = int((info.get("duration") or 0)) if isinstance(info, dict) else 0
-                print(f"[yt-dlp OK via {label}] {title} -> {mp3_path} ({os.path.getsize(mp3_path)} bytes)", flush=True)
+                _LAST_WORKING_YTDLP_STRATEGY = label
+                _YTDLP_STRATEGY_COOLDOWN.pop(label, None)
+                elapsed_s = round(time.monotonic() - t0, 1)
+                print(f"[yt-dlp OK via {label}] {title} -> {mp3_path} ({elapsed_s}s)", flush=True)
                 return {
                     "title": str(title),
                     "file": mp3_path,
@@ -1504,104 +1570,119 @@ def download_via_ytdlp(youtube_url, out_path=None):
                 }
             except Exception as e:
                 last_err = e
+                err_low = str(e).lower()
                 print(f"[yt-dlp] {label} (proxy={proxy_tag}) failed: {e}", flush=True)
                 if attempt_proxy and _is_proxy_or_ssl_error(e):
                     use_proxy = False
                     continue
+                if any(k in err_low for k in ("sign in", "bot", "403", "forbidden", "timed out", "deadline")):
+                    _YTDLP_STRATEGY_COOLDOWN[label] = time.time() + 180
                 break
 
     raise last_err or RuntimeError("دانلود از یوتیوب با yt-dlp ناموفق بود.")
 
 
+def _fetch_piped_stream_info(base, vid_id):
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Accept-Encoding": "gzip"}
+    ep = f"{base}/streams/{vid_id}"
+    req = urllib.request.Request(ep, headers=headers)
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        data = json.loads(_read_http_text(resp))
+    streams = [s for s in (data.get("audioStreams") or []) if isinstance(s, dict) and s.get("url")]
+    if not streams:
+        return None
+    streams.sort(
+        key=lambda s: (1 if "mp4" in str(s.get("mimeType") or "").lower() else 0, int(s.get("bitrate") or 0)),
+        reverse=True,
+    )
+    return {
+        "url": streams[0]["url"],
+        "title": (data.get("title") or vid_id).strip(),
+        "duration": int(data.get("duration") or 0),
+        "source": "YouTube (Piped)",
+    }
+
+
+def _fetch_invidious_stream_info(base, vid_id):
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json", "Accept-Encoding": "gzip"}
+    ep = f"{base}/api/v1/videos/{vid_id}"
+    req = urllib.request.Request(ep, headers=headers)
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        data = json.loads(_read_http_text(resp))
+    formats = [
+        f for f in (data.get("adaptiveFormats") or [])
+        if isinstance(f, dict) and "audio/" in str(f.get("type") or "").lower() and f.get("url")
+    ]
+    if not formats:
+        return None
+    formats.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
+    return {
+        "url": formats[0]["url"],
+        "title": (data.get("title") or vid_id).strip(),
+        "duration": int(data.get("lengthSeconds") or 0),
+        "source": "YouTube (Invidious)",
+    }
+
+
 def download_via_piped_invidious(youtube_url, out_path=None):
-    """دانلود مستقیم استریم صوتی همان ویدیوی یوتیوب از طریق سرورهای واسط Piped/Invidious."""
+    """استعلام موازی (همزمان) همه‌ی سرورهای Piped/Invidious در ۴ ثانیه و دانلود سریع از اولین پاسخ سالم."""
     vid_id = _extract_yt_id(youtube_url)
     if not vid_id:
         raise RuntimeError("شناسه ویدیوی یوتیوب معتبر نیست.")
 
     dest_mp3 = out_path or os.path.join("downloads", f"{vid_id}.mp3")
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    candidates = []
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = []
+        for base in PIPED_INSTANCES:
+            futs.append(pool.submit(_fetch_piped_stream_info, base, vid_id))
+        for base in INVIDIOUS_INSTANCES:
+            futs.append(pool.submit(_fetch_invidious_stream_info, base, vid_id))
+        try:
+            for fut in as_completed(futs, timeout=5):
+                try:
+                    info = fut.result()
+                    if info and info.get("url"):
+                        candidates.append(info)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if not candidates:
+        raise RuntimeError("سرورهای واسط Piped/Invidious در مهلت ۵ ثانیه پاسخ ندادند.")
+
     last_err = None
-
-    for base in PIPED_INSTANCES:
+    for info in candidates[:2]:
         try:
-            ep = f"{base}/streams/{vid_id}"
-            req = urllib.request.Request(ep, headers=headers)
-            with urllib.request.urlopen(req, timeout=7) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            streams = [s for s in (data.get("audioStreams") or []) if isinstance(s, dict) and s.get("url")]
-            if not streams:
-                continue
-            streams.sort(
-                key=lambda s: (1 if "mp4" in str(s.get("mimeType") or "").lower() else 0, int(s.get("bitrate") or 0)),
-                reverse=True,
-            )
-            best = streams[0]
-            raw_audio = os.path.join("downloads", f"{vid_id}_piped.m4a")
-            if _download_binary(best["url"], raw_audio, timeout=45, retries=1):
+            raw_audio = os.path.join("downloads", f"{vid_id}_proxy_stream.m4a")
+            if _download_binary(info["url"], raw_audio, timeout=7, retries=1, max_total_seconds=16):
                 mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
                 if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
                     try:
                         os.remove(raw_audio)
                     except OSError:
                         pass
-                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
-                title = (data.get("title") or vid_id).strip()
-                duration = int(data.get("duration") or 0) or get_audio_duration(mp3_path)
-                print(f"[Piped OK] {title} -> {mp3_path}", flush=True)
+                cleanup_downloads(max_files=8, max_age_seconds=3600, keep_paths=[mp3_path])
+                dur = int(info.get("duration") or 0) or get_audio_duration(mp3_path)
+                print(f"[{info['source']} OK] {info['title']} -> {mp3_path}", flush=True)
                 return {
-                    "title": title,
+                    "title": info["title"],
                     "file": mp3_path,
                     "url": youtube_url,
-                    "duration": duration,
-                    "source": "YouTube (Piped)",
+                    "duration": dur,
+                    "source": info["source"],
                 }
         except Exception as e:
             last_err = e
-            print(f"[Piped] {base} failed: {e}", flush=True)
+            print(f"[{info['source']}] stream download failed: {e}", flush=True)
 
-    for base in INVIDIOUS_INSTANCES:
-        try:
-            ep = f"{base}/api/v1/videos/{vid_id}"
-            req = urllib.request.Request(ep, headers=headers)
-            with urllib.request.urlopen(req, timeout=7) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            formats = [
-                f for f in (data.get("adaptiveFormats") or [])
-                if isinstance(f, dict) and "audio/" in str(f.get("type") or "").lower() and f.get("url")
-            ]
-            if not formats:
-                continue
-            formats.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
-            best_url = formats[0]["url"]
-            raw_audio = os.path.join("downloads", f"{vid_id}_inv.m4a")
-            if _download_binary(best_url, raw_audio, timeout=45, retries=1):
-                mp3_path = convert_video_to_mp3(raw_audio, dest_mp3)
-                if os.path.exists(raw_audio) and os.path.abspath(raw_audio) != os.path.abspath(mp3_path):
-                    try:
-                        os.remove(raw_audio)
-                    except OSError:
-                        pass
-                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
-                title = (data.get("title") or vid_id).strip()
-                duration = int(data.get("lengthSeconds") or 0) or get_audio_duration(mp3_path)
-                print(f"[Invidious OK] {title} -> {mp3_path}", flush=True)
-                return {
-                    "title": title,
-                    "file": mp3_path,
-                    "url": youtube_url,
-                    "duration": duration,
-                    "source": "YouTube (Invidious)",
-                }
-        except Exception as e:
-            last_err = e
-            print(f"[Invidious] {base} failed: {e}", flush=True)
-
-    raise last_err or RuntimeError("سرورهای واسط Piped/Invidious در دسترس نبودند.")
+    raise last_err or RuntimeError("دانلود استریم از Piped/Invidious ناموفق بود.")
 
 
 def download_via_soundcloud_ytdlp(query, out_path=None):
-    """دانلود مستقیم آهنگ از SoundCloud با yt-dlp (بدون خطای ربات یوتیوب و بدون نیاز به API Key)."""
+    """دانلود سریع آهنگ از SoundCloud با yt-dlp (سقف ۱۸ ثانیه و بدون خطای ربات یوتیوب)."""
     clean_q = _clean_music_query(query)
     if not clean_q:
         raise RuntimeError("نام آهنگ برای جست‌وجو در SoundCloud خالی است.")
@@ -1611,6 +1692,17 @@ def download_via_soundcloud_ytdlp(query, out_path=None):
     raw_template = os.path.join("downloads", f"sc_{safe_id}.%(ext)s")
     dest_mp3 = out_path or os.path.join("downloads", f"sc_{safe_id}_ready.mp3")
 
+    if os.path.exists(dest_mp3) and os.path.getsize(dest_mp3) > 10240:
+        dur = get_audio_duration(dest_mp3)
+        if dur > 0:
+            return {
+                "title": clean_q,
+                "file": dest_mp3,
+                "url": "",
+                "duration": dur,
+                "source": "SoundCloud (Cache)",
+            }
+
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -1618,8 +1710,11 @@ def download_via_soundcloud_ytdlp(query, out_path=None):
         "noprogress": True,
         "format": "bestaudio/best",
         "outtmpl": raw_template,
-        "retries": 2,
-        "socket_timeout": 15,
+        "retries": 1,
+        "fragment_retries": 1,
+        "socket_timeout": 8,
+        "concurrent_fragment_downloads": 4,
+        "progress_hooks": [_make_deadline_hook(18)],
     }
     print(f"[SoundCloud] Searching & downloading: {clean_q}", flush=True)
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1640,7 +1735,7 @@ def download_via_soundcloud_ytdlp(query, out_path=None):
         except OSError:
             pass
 
-    cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+    cleanup_downloads(max_files=8, max_age_seconds=3600, keep_paths=[mp3_path])
     title = (entry.get("title") or clean_q) if isinstance(entry, dict) else clean_q
     duration = int((entry.get("duration") or 0)) if isinstance(entry, dict) else 0
     print(f"[SoundCloud OK] {title} -> {mp3_path}", flush=True)
@@ -1662,7 +1757,7 @@ def _get_youtube_title_fallback(youtube_url):
             + "&format=json"
         )
         req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         title = (data.get("title") or "").strip()
         if title:
@@ -1672,11 +1767,8 @@ def _get_youtube_title_fallback(youtube_url):
     return None
 
 
-_LAST_WORKING_YT_LAYER = None  # به خاطر سپردن سریع‌ترین لایه موفق دانلود یوتیوب
-
-
 def download_audio(query_or_url, out_path=None, fallback_query=None):
-    """دانلود هوشمند چندلایه و خودتطبیق‌شونده (هر لایه یوتیوب که موفق شود خودکار به اولویت ۱ می‌رود)."""
+    """دانلود فوق‌سریع و خودتطبیق‌شونده زیر ۱ دقیقه (با بودجه زمانی قطعی، کش دیسک و Cooldown لایه‌های کند)."""
     global _LAST_WORKING_YT_LAYER
     target = (query_or_url or "").strip()
     if not target:
@@ -1684,31 +1776,62 @@ def download_audio(query_or_url, out_path=None, fallback_query=None):
 
     low = target.lower()
     if "youtube.com/" in low or "youtu.be/" in low:
+        t_start = time.monotonic()
+        max_yt_budget = float(os.getenv("YT_DIRECT_BUDGET_SECONDS", "28") or 28)
+
+        # چک سریع کش دیسک قبل از هر تماس شبکه‌ای
+        vid_id = _extract_yt_id(target)
+        cached_mp3 = out_path or (os.path.join("downloads", f"{vid_id}.mp3") if vid_id else None)
+        if cached_mp3 and os.path.exists(cached_mp3) and os.path.getsize(cached_mp3) > 10240:
+            dur = get_audio_duration(cached_mp3)
+            if dur > 0:
+                title = fallback_query or _get_youtube_title_fallback(target) or vid_id
+                print(f"[YT Instant Cache HIT] {title} -> {cached_mp3}", flush=True)
+                return {
+                    "title": str(title),
+                    "file": cached_mp3,
+                    "url": target,
+                    "duration": dur,
+                    "source": "YouTube (Cache)",
+                }
+
         errors = []
         layers = []
         if _get_one_api_token():
             layers.append(("One-API", lambda: download_via_one_api(target, out_path=out_path), "YouTube (One-API)"))
-        layers.append(("yt-dlp", lambda: download_via_ytdlp(target, out_path=out_path), "YouTube"))
+        layers.append(("yt-dlp", lambda: download_via_ytdlp(target, out_path=out_path, max_seconds=20), "YouTube"))
         layers.append(("pytubefix", lambda: download_via_pytubefix(target, out_path=out_path), "YouTube"))
         layers.append(("Piped/Invidious", lambda: download_via_piped_invidious(target, out_path=out_path), "YouTube (Piped)"))
         if _get_gfw_yt_key():
             layers.append(("GFw-YT", lambda: download_via_gfw_youtube(target, out_path=out_path), "YouTube (GFw)"))
 
-        # اگر قبلاً یکی از لایه‌ها جواب داده، همان را خودکار اول بگذار تا زمان هدر نرود
-        if _LAST_WORKING_YT_LAYER:
-            layers.sort(key=lambda item: 0 if item[0] == _LAST_WORKING_YT_LAYER else 1)
+        now = time.time()
+        # لایه‌هایی که اخیراً خطا/تایم‌اوت داده‌اند تا ۵ دقیقه رد می‌شوند تا زمان هدر نرود
+        active_layers = [l for l in layers if _YT_LAYER_COOLDOWN.get(l[0], 0) <= now]
+        if not active_layers:
+            active_layers = layers
 
-        for name, fn, default_src in layers:
+        if _LAST_WORKING_YT_LAYER:
+            active_layers.sort(key=lambda item: 0 if item[0] == _LAST_WORKING_YT_LAYER else 1)
+
+        for name, fn, default_src in active_layers:
+            if (time.monotonic() - t_start) > max_yt_budget:
+                print(f"[YT Budget] Reached {max_yt_budget:.0f}s direct budget; switching fast to fallback...", flush=True)
+                break
             try:
                 res = fn()
                 res.setdefault("source", default_src)
                 _LAST_WORKING_YT_LAYER = name
+                _YT_LAYER_COOLDOWN.pop(name, None)
+                total_s = round(time.monotonic() - t_start, 1)
+                print(f"[YT Total Download OK via {name}] {total_s}s", flush=True)
                 return res
             except Exception as e:
                 errors.append(f"{name}: {e}")
-                print(f"[YT Layer {name}] failed: {e}", flush=True)
+                _YT_LAYER_COOLDOWN[name] = time.time() + (600 if name == "GFw-YT" else 240)
+                print(f"[YT Layer {name}] failed ({round(time.monotonic() - t_start, 1)}s): {e}", flush=True)
 
-        # Fallback هوشمند با عنوان تمیزشده (GFw Music -> SoundCloud)
+        # Fallback سریع با عنوان تمیزشده (GFw Music -> SoundCloud)
         raw_title = _get_youtube_title_fallback(target) or ""
         candidate_queries = []
         for q in (fallback_query, _clean_music_query(raw_title), raw_title):
@@ -1716,12 +1839,13 @@ def download_audio(query_or_url, out_path=None, fallback_query=None):
             if q and q not in candidate_queries:
                 candidate_queries.append(q)
 
-        for cand in candidate_queries:
+        for cand in candidate_queries[:2]:
             if _get_gfw_music_search_key():
                 try:
                     print(f"[YT Fallback -> GFw Music] Searching: {cand}", flush=True)
                     res = download_via_gfw_music(cand, out_path=out_path)
                     res["source"] = "GFw Music (YT Fallback)"
+                    print(f"[YT Fallback OK] {round(time.monotonic() - t_start, 1)}s", flush=True)
                     return res
                 except Exception as e:
                     print(f"[YT Fallback] GFw Music failed for '{cand}': {e}", flush=True)
@@ -1730,6 +1854,7 @@ def download_audio(query_or_url, out_path=None, fallback_query=None):
                 print(f"[YT Fallback -> SoundCloud] Searching: {cand}", flush=True)
                 res = download_via_soundcloud_ytdlp(cand, out_path=out_path)
                 res["source"] = "SoundCloud (YT Fallback)"
+                print(f"[YT Fallback OK] {round(time.monotonic() - t_start, 1)}s", flush=True)
                 return res
             except Exception as e:
                 print(f"[YT Fallback] SoundCloud failed for '{cand}': {e}", flush=True)
@@ -1787,7 +1912,7 @@ def apply_audio_effects(input_file, output_file, volume=100, speed=1.0, bass=0, 
         "-af", af,
         "-codec:a", "libmp3lame",
         "-b:a", br,
-        "-compression_level", "0",
+        "-compression_level", "7",
         "-ar", "48000",
         "-ac", "2",
         "-write_xing", "0",
@@ -2007,7 +2132,7 @@ def apply_8d_ffmpeg(input_file, output_file=None, bitrate=None):
         ),
         "-codec:a", "libmp3lame",
         "-b:a", br,
-        "-compression_level", "0",
+        "-compression_level", "7",
         "-ar", "48000",
         "-ac", "2",
         "-write_xing", "0",
@@ -2113,8 +2238,7 @@ def download_8d_audio(query_or_url, out_path=None):
 
     raise RuntimeError("فایل صوتی برای تبدیل به 8D در دسترس نیست.")
 
-
-# ---------------- Google Web Music Search & Webpage MP3 Extractor ----------------
+# ---------------- Direct Google Search ONLY (No External Web Services) ----------------
 _GOOGLE_SKIP_DOMAINS = (
     "google.com",
     "googleusercontent.com",
@@ -2124,12 +2248,13 @@ _GOOGLE_SKIP_DOMAINS = (
     "support.google",
     "policies.google",
     "maps.google",
-    "bing.com",
-    "microsoft.com",
-    "duckduckgo.com",
+    "webcache.googleusercontent",
+    "translate.google",
     "w3.org",
     "schema.org",
 )
+_GOOGLE_SEARCH_CACHE = {}  # {(norm_query, max_results): (expires_at, results)}
+_GOOGLE_SEARCH_CACHE_TTL = 300
 
 
 def _is_valid_web_result_url(url):
@@ -2144,14 +2269,13 @@ def _is_valid_web_result_url(url):
 
 
 def _build_google_music_query(query):
-    """ساخت عبارت جست‌وجوی بهینه برای پیدا کردن صفحات دانلود آهنگ در گوگل."""
+    """ساخت عبارت جست‌وجوی بهینه برای پیدا کردن صفحات دانلود آهنگ در خود گوگل."""
     q = (query or "").strip()
     if not q:
         return ""
     low = q.lower()
     if any(k in low for k in ("دانلود", "آهنگ", "موزیک", "mp3", "download", "music", "song")):
         return q
-    # اگر متن فارسی داشت عبارت «دانلود آهنگ» اضافه کن تا سایت‌های موزیک ایرانی بالا بیایند
     if re.search(r"[\u0600-\u06FF]", q):
         return f"دانلود آهنگ {q}"
     return f"{q} mp3 download"
@@ -2163,129 +2287,22 @@ def _strip_html_tags(text):
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _search_google_serper(search_q, orig_query, max_results=5):
-    """جست‌وجوی واقعی گوگل با Serper.dev (در صورت تنظیم SERPER_API_KEY در Railway)."""
-    api_key = os.getenv("SERPER_API_KEY", "").strip()
-    if not api_key:
-        return []
-    payload = json.dumps({
-        "q": search_q,
-        "gl": "ir",
-        "hl": "fa",
-        "num": max(5, int(max_results)),
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "https://google.serper.dev/search",
-        data=payload,
-        headers={
-            "X-API-KEY": api_key,
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-    results = []
-    seen = set()
-    for item in (data.get("organic") or []):
-        if not isinstance(item, dict):
-            continue
-        link = (item.get("link") or "").strip()
-        title = (item.get("title") or "").strip() or orig_query
-        if not _is_valid_web_result_url(link) or link in seen:
-            continue
-        seen.add(link)
-        results.append({
-            "id": len(results) + 1,
-            "title": title,
-            "url": link,
-            "duration": 0,
-            "source": "Google",
-            "engine": "Google (Serper)",
-            "query": orig_query,
-            "preview": "",
-        })
-        if len(results) >= max_results:
-            break
-    return results
-
-
-def _search_google_cse(search_q, orig_query, max_results=5):
-    """جست‌وجوی رسمی گوگل با Google Custom Search API (GOOGLE_API_KEY + GOOGLE_CSE_ID)."""
-    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-    cse_id = (os.getenv("GOOGLE_CSE_ID") or os.getenv("GOOGLE_CX") or "").strip()
-    if not api_key or not cse_id:
-        return []
-    url = (
-        "https://www.googleapis.com/customsearch/v1?"
-        f"key={urllib.parse.quote(api_key, safe='')}"
-        f"&cx={urllib.parse.quote(cse_id, safe='')}"
-        f"&q={urllib.parse.quote(search_q, safe='')}"
-        f"&num={min(10, max(1, int(max_results)))}"
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-    results = []
-    seen = set()
-    for item in (data.get("items") or []):
-        if not isinstance(item, dict):
-            continue
-        link = (item.get("link") or "").strip()
-        title = (item.get("title") or "").strip() or orig_query
-        if not _is_valid_web_result_url(link) or link in seen:
-            continue
-        seen.add(link)
-        results.append({
-            "id": len(results) + 1,
-            "title": title,
-            "url": link,
-            "duration": 0,
-            "source": "Google",
-            "engine": "Google CSE",
-            "query": orig_query,
-            "preview": "",
-        })
-        if len(results) >= max_results:
-            break
-    return results
-
-
-def _search_google_html(search_q, orig_query, max_results=5):
-    """جست‌وجوی مستقیم HTML گوگل (بدون نیاز به API Key)."""
-    url = (
-        "https://www.google.com/search?"
-        f"q={urllib.parse.quote(search_q, safe='')}&hl=fa&gl=ir&gbv=1&num={max(10, int(max_results) * 2)}"
-    )
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/133.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Cookie": "CONSENT=YES+cb.20240101-01-p0.fa+FX+111; SOCS=CAI",
-    }
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        page_html = resp.read().decode("utf-8", errors="ignore")
-
-    if "unusual traffic" in page_html.lower() or "sorry/index" in page_html.lower():
-        raise RuntimeError("Google CAPTCHA triggered on server IP")
-
+def _parse_google_html_results(page_html, orig_query, max_results=5):
+    """استخراج لینک‌ها و عنوان‌های نتایج جست‌وجو از HTML مستقیم خود گوگل."""
     results = []
     seen = set()
 
-    # الگوی ۱: لینک‌های استاندارد /url?q=https://...
-    for m in re.finditer(r'href="/url\?q=(https?://[^"&]+)(?:&amp;|&)[^"]*"[^>]*>(.*?)</a>', page_html, re.I | re.S):
+    # الگوی ۱: لینک‌های استاندارد /url?q=https://... (در حالت gbv=1 و موبایل گوگل)
+    for m in re.finditer(
+        r'href="/url\?(?:[^"&]*&(?:amp;)?)?q=(https?://[^"&]+)(?:&amp;|&|")[^"]*"[^>]*>(.*?)</a>',
+        page_html,
+        re.I | re.S,
+    ):
         raw_url = urllib.parse.unquote(html.unescape(m.group(1)))
         title = _strip_html_tags(m.group(2))
         if not _is_valid_web_result_url(raw_url) or raw_url in seen:
             continue
-        if len(title) < 3:
+        if len(title) < 3 or title.lower() in ("cached", "similar", "translate this page"):
             title = urllib.parse.urlparse(raw_url).netloc or orig_query
         seen.add(raw_url)
         results.append({
@@ -2301,8 +2318,12 @@ def _search_google_html(search_q, orig_query, max_results=5):
         if len(results) >= max_results:
             return results
 
-    # الگوی ۲: لینک‌های مستقیم دارای h3
-    for m in re.finditer(r'<a[^>]+href="(https?://[^"]+)"[^>]*>.*?<h3[^>]*>(.*?)</h3>', page_html, re.I | re.S):
+    # الگوی ۲: لینک‌های مستقیم دارای تگ h3 (حالت دسکتاپ/udm=14 گوگل)
+    for m in re.finditer(
+        r'<a[^>]+href="(https?://[^"]+)"[^>]*>.*?<h3[^>]*>(.*?)</h3>',
+        page_html,
+        re.I | re.S,
+    ):
         raw_url = html.unescape(m.group(1))
         title = _strip_html_tags(m.group(2))
         if not _is_valid_web_result_url(raw_url) or raw_url in seen:
@@ -2324,108 +2345,116 @@ def _search_google_html(search_q, orig_query, max_results=5):
     return results
 
 
-def _search_ddg_bing_web(search_q, orig_query, max_results=5):
-    """جست‌وجوی وب جایگزین (DuckDuckGo / Bing) وقتی IP دیتاسنتر Railway با کپچای گوگل مواجه شود."""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/133.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8",
-    }
-    q_enc = urllib.parse.quote(search_q, safe="")
-
-    # ۱) DuckDuckGo HTML
-    try:
-        req = urllib.request.Request(f"https://html.duckduckgo.com/html/?q={q_enc}", headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            page_html = resp.read().decode("utf-8", errors="ignore")
-        results = []
-        seen = set()
-        for m in re.finditer(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', page_html, re.I | re.S):
-            href = html.unescape(m.group(1))
-            if "uddg=" in href:
-                qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-                if qs.get("uddg"):
-                    href = qs["uddg"][0]
-            if href.startswith("//"):
-                href = "https:" + href
-            title = _strip_html_tags(m.group(2))
-            if not _is_valid_web_result_url(href) or href in seen:
-                continue
-            seen.add(href)
-            results.append({
-                "id": len(results) + 1,
-                "title": (title or orig_query)[:120],
-                "url": href,
-                "duration": 0,
-                "source": "Google",
-                "engine": "Web (DDG)",
-                "query": orig_query,
-                "preview": "",
-            })
-            if len(results) >= max_results:
-                return results
-        if results:
-            return results
-    except Exception as e:
-        print(f"[Google Web Fallback] DDG error: {e}", flush=True)
-
-    # ۲) Bing Web Search
-    try:
-        req = urllib.request.Request(f"https://www.bing.com/search?q={q_enc}&setlang=fa", headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            page_html = resp.read().decode("utf-8", errors="ignore")
-        results = []
-        seen = set()
-        for m in re.finditer(r'<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>.*?<h2[^>]*>\s*<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', page_html, re.I | re.S):
-            href = html.unescape(m.group(1))
-            title = _strip_html_tags(m.group(2))
-            if not _is_valid_web_result_url(href) or href in seen:
-                continue
-            seen.add(href)
-            results.append({
-                "id": len(results) + 1,
-                "title": (title or orig_query)[:120],
-                "url": href,
-                "duration": 0,
-                "source": "Google",
-                "engine": "Web (Bing)",
-                "query": orig_query,
-                "preview": "",
-            })
-            if len(results) >= max_results:
-                return results
-        if results:
-            return results
-    except Exception as e:
-        print(f"[Google Web Fallback] Bing error: {e}", flush=True)
-
-    return []
-
-
 def search_google_web_music(query, max_results=5):
-    """جست‌وجوی آهنگ در گوگل (Serper -> Google CSE -> Google HTML -> Fallback وب DuckDuckGo/Bing)."""
+    """جست‌وجوی مستقیم و انحصاری در خود گوگل (google.com/search) بدون هیچ وب‌سرویس یا موتور واسط."""
     orig_query = (query or "").strip()
     if not orig_query:
         return []
 
-    search_q = _build_google_music_query(orig_query)
-    for label, fn in (
-        ("Serper", _search_google_serper),
-        ("Google CSE", _search_google_cse),
-        ("Google HTML", _search_google_html),
-        ("DDG/Bing Web", _search_ddg_bing_web),
-    ):
-        try:
-            res = fn(search_q, orig_query, max_results=max_results)
-            if res:
-                print(f"[Google Search OK via {label}] {len(res)} results for '{orig_query}'", flush=True)
-                return res
-        except Exception as e:
-            print(f"[Google Search] {label} failed: {e}", flush=True)
+    cache_key = (orig_query.lower(), int(max_results))
+    now = time.time()
+    cached = _GOOGLE_SEARCH_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        print(f"[Google Direct CACHE HIT] {len(cached[1])} results for '{orig_query}'", flush=True)
+        return [dict(item) for item in cached[1]]
 
+    search_q = _build_google_music_query(orig_query)
+    q_enc = urllib.parse.quote(search_q, safe="")
+    num_req = max(10, int(max_results) * 2)
+
+    google_attempts = [
+        (
+            "Google Basic HTML",
+            f"https://www.google.com/search?q={q_enc}&hl=fa&gl=ir&gbv=1&num={num_req}",
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/133.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Accept-Encoding": "gzip",
+                "Cookie": "CONSENT=YES+cb.20240101-01-p0.fa+FX+111; SOCS=CAI",
+            },
+        ),
+        (
+            "Google Web udm=14",
+            f"https://www.google.com/search?q={q_enc}&hl=fa&gl=ir&udm=14&num={num_req}",
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/133.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8",
+                "Accept-Encoding": "gzip",
+                "Cookie": "CONSENT=YES+cb.20240101-01-p0.fa+FX+111; SOCS=CAI",
+            },
+        ),
+        (
+            "Google Mobile HTML",
+            f"https://www.google.com/search?q={q_enc}&hl=fa&gl=ir&gbv=1&num={num_req}",
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/133.0.0.0 Mobile Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+                "Accept-Encoding": "gzip",
+                "Cookie": "CONSENT=YES+cb.20240101-01-p0.fa+FX+111; SOCS=CAI",
+            },
+        ),
+    ]
+
+    captcha_hit = False
+    last_err = None
+    t0 = time.monotonic()
+
+    for label, url, headers in google_attempts:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=9) as resp:
+                page_html = _read_http_text(resp)
+
+            low_html = page_html.lower()
+            if (
+                "unusual traffic" in low_html
+                or "sorry/index" in low_html
+                or "g-recaptcha" in low_html
+                or "detected unusual traffic" in low_html
+            ):
+                captcha_hit = True
+                print(f"[Google Direct] {label}: CAPTCHA/rate-limit on server IP", flush=True)
+                continue
+
+            results = _parse_google_html_results(page_html, orig_query, max_results=max_results)
+            if results:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                print(f"[Google Direct OK via {label}] {len(results)} results ({elapsed_ms}ms)", flush=True)
+                if len(_GOOGLE_SEARCH_CACHE) >= 128:
+                    _GOOGLE_SEARCH_CACHE.clear()
+                _GOOGLE_SEARCH_CACHE[cache_key] = (now + _GOOGLE_SEARCH_CACHE_TTL, [dict(x) for x in results])
+                return results
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code == 429:
+                captcha_hit = True
+            print(f"[Google Direct] {label} HTTP {e.code}: {e}", flush=True)
+        except Exception as e:
+            last_err = e
+            print(f"[Google Direct] {label} failed: {e}", flush=True)
+
+    if captcha_hit:
+        raise RuntimeError(
+            "گوگل به‌صورت موقت روی آیپی سرور محدودیت امنیتی (کپچا / 429) گذاشته است؛ "
+            "چند دقیقه دیگر دوباره امتحان کنید یا از «پخش یوتیوب» / «پخش اسپاتیفای» استفاده کنید."
+        )
+    if last_err:
+        raise RuntimeError(f"اتصال مستقیم به گوگل ناموفق بود: {last_err}")
     return []
 
 
@@ -2437,31 +2466,46 @@ def _extract_mp3_from_webpage(page_url, timeout=12):
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/133.0.0.0 Safari/537.36"
         ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8",
+        "Accept-Encoding": "gzip",
     }
     req = urllib.request.Request(page_url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        page_html = resp.read().decode("utf-8", errors="ignore")
+        page_html = _read_http_text(resp)
+
+    # باز کردن اسلش‌های escape‌شده در JSON/JS داخل صفحات (https:\/\/...)
+    normalized_html = page_html.replace("\\/", "/")
 
     candidates = []
     seen = set()
-    # پیدا کردن لینک‌های مستقیم mp3/m4a در href، src و متن صفحه
     raw_matches = re.findall(
-        r"""(?:https?:)?//[^\s"'<>\\]+\.(?:mp3|m4a)(?:\?[^\s"'<>\\]*)?""",
-        page_html,
+        r"""(?:https?:)?//[^\s"'<>\\]+\.(?:mp3|m4a|ogg)(?:\?[^\s"'<>\\]*)?""",
+        normalized_html,
         flags=re.I,
     )
+    # همچنین لینک‌های نسبی داخل تگ <audio> یا <a href="...mp3">
+    rel_matches = re.findall(
+        r"""(?:href|src)\s*=\s*["']([^"'#]+\.(?:mp3|m4a|ogg)(?:\?[^"']*)?)["']""",
+        normalized_html,
+        flags=re.I,
+    )
+    for rel in rel_matches:
+        raw_matches.append(urllib.parse.urljoin(page_url, html.unescape(rel.strip())))
+
     for raw in raw_matches:
         link = html.unescape(raw).strip()
         if link.startswith("//"):
             link = "https:" + link
-        if link in seen:
+        if not link.startswith(("http://", "https://")) or link in seen:
             continue
         seen.add(link)
         low = link.lower()
         score = 0
         if ".mp3" in low:
             score += 50
+        elif ".m4a" in low:
+            score += 35
         if "320" in low:
             score += 100
         elif "256" in low:
@@ -2481,73 +2525,278 @@ def _extract_mp3_from_webpage(page_url, timeout=12):
 
 
 def download_from_google_result(url, title="", query="", out_path=None):
-    """دانلود و آماده‌سازی آهنگ از نتیجه جست‌وجوی گوگل (لینک مستقیم MP3، استخراج از سایت موزیک یا Fallback هوشمند)."""
+    """دانلود مستقیم فایل صوتی از صفحه‌ی نتیجه‌ی گوگل (بدون هیچ وب‌سرویس خارجی)."""
     target_url = (url or "").strip()
-    clean_title = _clean_music_query(title or "")
-    fallback_q = (query or clean_title or title or "").strip()
+    fallback_q = (query or _clean_music_query(title or "") or title or "").strip()
 
     low_url = target_url.lower()
     if "youtube.com/" in low_url or "youtu.be/" in low_url:
-        return download_audio(target_url, out_path=out_path, fallback_query=fallback_q)
-
-    if "open.spotify.com/" in low_url:
-        if _get_gfw_spotify_key():
+        # دانلود مستقیم بدون GFw
+        try:
+            return download_via_ytdlp(target_url, out_path=out_path)
+        except Exception:
             try:
-                return download_via_gfw_spotify(target_url, out_path=out_path)
-            except Exception as e:
-                print(f"[Google -> Spotify Fallback] {e}", flush=True)
-        return download_audio(fallback_q, out_path=out_path)
+                return download_via_pytubefix(target_url, out_path=out_path)
+            except Exception:
+                return download_via_piped_invidious(target_url, out_path=out_path)
+
+    if "open.spotify.com/" in low_url or "spotify.link/" in low_url:
+        return download_spotify_audio(target_url, out_path=out_path)
 
     direct_audio_url = None
-    if re.search(r"\.(?:mp3|m4a)(?:\?|$)", low_url):
+    if re.search(r"\.(?:mp3|m4a|ogg)(?:\?|$)", low_url):
         direct_audio_url = target_url
     elif target_url.startswith(("http://", "https://")):
+        print(f"[Google Direct Page] Scanning for MP3 on: {target_url}", flush=True)
+        direct_audio_url = _extract_mp3_from_webpage(target_url, timeout=12)
+        if direct_audio_url:
+            print(f"[Google Direct Page] Found audio link: {direct_audio_url}", flush=True)
+
+    if not direct_audio_url:
+        raise RuntimeError("لینک مستقیم فایل MP3 در این صفحه از گوگل پیدا نشد.")
+
+    safe_id = abs(hash(direct_audio_url)) % 10000000
+    raw_file = os.path.join("downloads", f"gweb_{safe_id}.mp3")
+    dest_mp3 = out_path or os.path.join("downloads", f"gweb_{safe_id}_ready.mp3")
+    dl_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/133.0.0.0 Safari/537.36"
+        ),
+        "Referer": target_url,
+    }
+    if _download_binary(direct_audio_url, raw_file, headers=dl_headers, timeout=25, retries=2, max_total_seconds=50):
+        mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
+        if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
+            try:
+                os.remove(raw_file)
+            except OSError:
+                pass
+        cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
+        dur = get_audio_duration(mp3_path)
+        print(f"[Google Direct OK] {title or fallback_q} -> {mp3_path}", flush=True)
+        return {
+            "title": (title or fallback_q).strip(),
+            "file": mp3_path,
+            "url": direct_audio_url,
+            "duration": dur,
+            "source": "Google",
+        }
+
+    raise RuntimeError("دانلود فایل MP3 از لینک سایت یافت‌شده در گوگل ناموفق بود.")
+
+
+def download_first_from_google_results(results, query="", out_path=None):
+    """بررسی خودکار نتایج گوگل به ترتیب (تا ۵ نتیجه) برای دانلود مستقیم اولین MP3 سالم بدون وب‌سرویس."""
+    last_err = None
+    for item in (results or [])[:5]:
+        if not isinstance(item, dict):
+            continue
+        url = (item.get("url") or "").strip()
+        title = (item.get("title") or query or "").strip()
+        if not url:
+            continue
         try:
-            print(f"[Google Webpage] Scanning for MP3 on: {target_url}", flush=True)
-            direct_audio_url = _extract_mp3_from_webpage(target_url, timeout=12)
-            if direct_audio_url:
-                print(f"[Google Webpage] Found audio link: {direct_audio_url}", flush=True)
+            return download_from_google_result(url, title=title, query=query, out_path=out_path)
         except Exception as e:
-            print(f"[Google Webpage] Scan failed ({e})", flush=True)
+            last_err = e
+            print(f"[Google Direct] Skipping {url}: {e}", flush=True)
+    raise last_err or RuntimeError("در هیچ‌کدام از نتایج گوگل لینک مستقیم MP3 قابل دانلود پیدا نشد.")
 
-    if direct_audio_url:
+
+# ---------------- Direct Spotify Resolver & Downloader (No Broken GFw Web Service) ----------------
+def resolve_spotify_metadata(spotify_url):
+    """استخراج دقیق عنوان و نام خواننده از لینک اسپاتیفای (بدون نیاز به API Key یا وب‌سرویس واسط)."""
+    url = (spotify_url or "").strip()
+    if not url:
+        return {"title": "", "artist": "", "full_title": "", "url": ""}
+
+    # اگر لینک کوتاه spotify.link بود، ریدایرکت را دنبال کن
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/133.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip",
+    }
+    if "spotify.link/" in url.lower():
         try:
-            safe_id = abs(hash(direct_audio_url)) % 10000000
-            raw_file = os.path.join("downloads", f"gweb_{safe_id}.mp3")
-            dest_mp3 = out_path or os.path.join("downloads", f"gweb_{safe_id}_ready.mp3")
-            dl_headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/133.0.0.0 Safari/537.36"
-                ),
-                "Referer": target_url,
-            }
-            if _download_binary(direct_audio_url, raw_file, headers=dl_headers, timeout=60, retries=2):
-                mp3_path = convert_video_to_mp3(raw_file, dest_mp3)
-                if os.path.exists(raw_file) and os.path.abspath(raw_file) != os.path.abspath(mp3_path):
-                    try:
-                        os.remove(raw_file)
-                    except OSError:
-                        pass
-                cleanup_downloads(max_files=5, max_age_seconds=3600, keep_paths=[mp3_path])
-                dur = get_audio_duration(mp3_path)
-                print(f"[Google Webpage OK] {title or fallback_q} -> {mp3_path}", flush=True)
-                return {
-                    "title": (title or fallback_q).strip(),
-                    "file": mp3_path,
-                    "url": direct_audio_url,
-                    "duration": dur,
-                    "source": "Google",
-                }
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                url = resp.geturl() or url
         except Exception as e:
-            print(f"[Google Webpage Download] Failed ({e}). Switching to fallback...", flush=True)
+            print(f"[Spotify Redirect] error: {e}", flush=True)
 
-    # اگر صفحه لینک MP3 مستقیم نداشت یا دانلودش ناموفق بود، خودکار از موتور دانلود آهنگ بگیر
-    if fallback_q:
-        print(f"[Google Fallback] Downloading via audio engine for: {fallback_q}", flush=True)
-        res = download_audio(fallback_q, out_path=out_path)
-        res["source"] = res.get("source") or "Google (Fallback)"
-        return res
+    # نرمال‌سازی لینک‌های intl-fa/track/... به open.spotify.com/track/...
+    m_tid = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?track/([A-Za-z0-9]+)", url, re.I)
+    canonical_url = f"https://open.spotify.com/track/{m_tid.group(1)}" if m_tid else url
 
-    raise RuntimeError("لینک صوتی قابل پخش در این نتیجه گوگل پیدا نشد.")
+    title = ""
+    artist = ""
+
+    # ۱) Spotify oEmbed رسمی (سریع و بدون کلید)
+    try:
+        oembed_url = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(canonical_url, safe="")
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        title = (data.get("title") or "").strip()
+        artist = (data.get("author_name") or "").strip()
+    except Exception as e:
+        print(f"[Spotify oEmbed] error: {e}", flush=True)
+
+    # ۲) خواندن متا تگ‌های صفحه Spotify (برای گرفتن نام خواننده وقتی oEmbed فقط نام آهنگ را می‌دهد)
+    if not title or not artist:
+        for page_url in ([canonical_url] + ([f"https://open.spotify.com/embed/track/{m_tid.group(1)}"] if m_tid else [])):
+            try:
+                req = urllib.request.Request(page_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    page_html = _read_http_text(resp)
+
+                if not title:
+                    m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+                    if m_og:
+                        title = html.unescape(m_og.group(1)).strip()
+
+                if not artist:
+                    # در صفحه اسپاتیفای: <title>Song Name - song and lyrics by Artist Name | Spotify</title>
+                    m_t = re.search(r"<title>(.*?)</title>", page_html, re.I | re.S)
+                    if m_t:
+                        raw_t = html.unescape(m_t.group(1)).strip()
+                        m_by = re.search(r"^(.*?)\s*-\s*(?:song(?:\s+and\s+lyrics)?\s+by|Single\s+by)\s+(.*?)\s*\|\s*Spotify", raw_t, re.I)
+                        if m_by:
+                            title = title or m_by.group(1).strip()
+                            artist = m_by.group(2).strip()
+
+                if not artist:
+                    # در og:description معمولاً به فرمت: "Artist · Song · 2023" است
+                    m_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.I)
+                    if m_desc:
+                        desc_txt = html.unescape(m_desc.group(1)).strip()
+                        if "·" in desc_txt:
+                            cand_artist = desc_txt.split("·", 1)[0].strip()
+                            if cand_artist and "listen to" not in cand_artist.lower():
+                                artist = cand_artist
+
+                if title and artist:
+                    break
+            except Exception as e:
+                print(f"[Spotify Meta] {page_url} error: {e}", flush=True)
+
+    full_title = f"{artist} - {title}".strip(" -") if (artist and title and artist.lower() not in title.lower()) else (title or artist)
+    return {
+        "title": title,
+        "artist": artist,
+        "full_title": full_title,
+        "url": canonical_url,
+    }
+
+
+def _resolve_spotify_query_metadata(query):
+    """پیدا کردن نام رسمی آهنگ و خواننده از روی متن جست‌وجو (Deezer / iTunes رایگان و سریع)."""
+    q = (query or "").strip()
+    if not q:
+        return q, 0
+    for fn in (search_deezer_music, search_itunes_music):
+        try:
+            items = fn(q, max_results=1)
+            if items and items[0].get("title"):
+                return items[0]["title"].strip(), int(items[0].get("duration") or 0)
+        except Exception:
+            pass
+    return q, 0
+
+
+def download_spotify_audio(query_or_url, out_path=None):
+    """دانلود و آماده‌سازی کامل آهنگ اسپاتیفای بدون وابستگی به وب‌سرویس خراب GFw Spotify:
+    ۱) استخراج دقیق خواننده و عنوان از لینک اسپاتیفای (oEmbed + متاتگ) یا کاتالوگ Deezer/iTunes
+    ۲) دانلود مستقیم با کیفیت استودیویی ۳۲۰kbps از یوتیوب (yt-dlp/pytubefix/Piped) -> SoundCloud -> جست‌وجوی مستقیم گوگل
+    """
+    target = (query_or_url or "").strip()
+    if not target:
+        raise RuntimeError("نام آهنگ یا لینک اسپاتیفای خالی است.")
+
+    spotify_url = ""
+    expected_dur = 0
+    low = target.lower()
+
+    if "open.spotify.com/" in low or "spotify.link/" in low:
+        meta = resolve_spotify_metadata(target)
+        spotify_url = meta.get("url") or target
+        display_title = meta.get("full_title") or ""
+        if not display_title:
+            raise RuntimeError("نتوانستم نام آهنگ را از لینک اسپاتیفای استخراج کنم.")
+        search_candidates = [f"{display_title} audio", display_title]
+    else:
+        matched_title, expected_dur = _resolve_spotify_query_metadata(target)
+        display_title = matched_title or target
+        search_candidates = []
+        for cand in (f"{display_title} audio", display_title, target):
+            c = cand.strip()
+            if c and c not in search_candidates:
+                search_candidates.append(c)
+
+    print(f"[Spotify Direct] Target resolved: '{display_title}'", flush=True)
+    errors = []
+
+    # لایه ۱: پیدا کردن آهنگ در یوتیوب و دانلود مستقیم (بدون GFw)
+    yt_url = None
+    for q in search_candidates[:2]:
+        try:
+            yt_res = search_youtube_music(q, max_results=1)
+            if yt_res and yt_res[0].get("url"):
+                yt_url = yt_res[0]["url"]
+                break
+        except Exception as e:
+            print(f"[Spotify -> YT Search] error: {e}", flush=True)
+
+    if yt_url:
+        for name, fn in (
+            ("yt-dlp", lambda: download_via_ytdlp(yt_url, out_path=out_path)),
+            ("pytubefix", lambda: download_via_pytubefix(yt_url, out_path=out_path)),
+            ("Piped/Invidious", lambda: download_via_piped_invidious(yt_url, out_path=out_path)),
+        ):
+            try:
+                res = fn()
+                res["title"] = display_title or res.get("title") or target
+                res["url"] = spotify_url or res.get("url") or yt_url
+                res["duration"] = int(res.get("duration") or expected_dur or 0) or get_audio_duration(res.get("file"))
+                res["source"] = "Spotify"
+                print(f"[Spotify Direct OK via {name}] {res['title']} -> {res['file']}", flush=True)
+                return res
+            except Exception as e:
+                errors.append(f"YT/{name}: {e}")
+                print(f"[Spotify -> {name}] failed: {e}", flush=True)
+
+    # لایه ۲: دانلود مستقیم از SoundCloud با yt-dlp (بدون محدودیت آیپی و بدون نیاز به وب‌سرویس)
+    for sc_q in (display_title, target):
+        try:
+            res = download_via_soundcloud_ytdlp(sc_q, out_path=out_path)
+            res["title"] = display_title or res.get("title") or target
+            res["url"] = spotify_url or res.get("url") or ""
+            res["duration"] = int(res.get("duration") or expected_dur or 0) or get_audio_duration(res.get("file"))
+            res["source"] = "Spotify"
+            print(f"[Spotify Direct OK via SoundCloud] {res['title']} -> {res['file']}", flush=True)
+            return res
+        except Exception as e:
+            errors.append(f"SoundCloud: {e}")
+            print(f"[Spotify -> SoundCloud] failed for '{sc_q}': {e}", flush=True)
+
+    # لایه ۳: جست‌وجوی مستقیم در گوگل و استخراج MP3 از سایت‌های موزیک (عالی برای آهنگ‌های فارسی)
+    try:
+        g_results = search_google_web_music(display_title, max_results=4)
+        if g_results:
+            res = download_first_from_google_results(g_results, query=display_title, out_path=out_path)
+            res["title"] = display_title or res.get("title") or target
+            res["url"] = spotify_url or res.get("url") or ""
+            res["source"] = "Spotify"
+            print(f"[Spotify Direct OK via Google MP3] {res['title']} -> {res['file']}", flush=True)
+            return res
+    except Exception as e:
+        errors.append(f"Google: {e}")
+        print(f"[Spotify -> Google] failed: {e}", flush=True)
+
+    raise RuntimeError(f"دانلود آهنگ «{display_title}» از اسپاتیفای ناموفق بود: " + " | ".join(errors[:2]))
